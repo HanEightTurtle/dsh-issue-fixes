@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH 问题修复（升级参数 + 流断开重试）",
+    "description": "面向 DeepSeek Harness 0.3 的 Host-only 修复合集。在工具调用 block-end 组装前规范化模型生成的 sandbox_permissions/justification 参数：请求模式等于或弱于会话模式时删除多余升级字段，真正更宽的请求缺失空 justification 时补一句非空理由，并删除孤立 justification，不修改工具 schema、系统提示词或最终执行参数；stream-retry 子路径还按 provider 解析后的宿主重试策略与共享重试投影自动重试流截断失败（stream closed before response.completed 或 terminal event、stream disconnected before completion，以及整条 message 仅为 unexpected EOF）。无运行时依赖。限制：仅规范化配置工具列表中的 tool-call block-end 块；无法解析有效模式时按 fail-safe 保留升级请求；流匹配只覆盖已确认的上述文案（unexpected EOF 须为整条消息）；流重试仍遵循 provider 重试策略与宿主 waterfall 顺序（本插件预算耗尽后，下游重试插件可能继续按其预算重试）。"
+  }
+}

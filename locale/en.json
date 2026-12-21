@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Issue Fixes (escalation args + stream retry)",
+    "description": "Host-only DeepSeek Harness 0.3 fix bundle. Normalizes model-authored sandbox_permissions/justification arguments on tool-call block-end chunks before assembly (removing redundant escalation fields when the requested mode is equal to or weaker than the session mode, filling a sentence for genuinely wider requests, and dropping orphan justifications) without changing tool schemas, prompts, or execution arguments; the stream-retry subpath additionally retries stream truncation failures (stream closed before response.completed or a terminal event, stream disconnected before completion, or a message consisting only of unexpected EOF) through the provider's resolved DSH retry policy and shared retry projection. No runtime dependencies. Limits: only tool-call block-end chunks for configured tools are normalized, mode resolution failures fail safe by preserving escalation requests, stream matching covers only the listed confirmed wordings (unexpected EOF must be the entire message), and stream retry still follows provider retry policies and host waterfall ordering (a downstream retry plugin may continue retrying after this plugin's budget is exhausted)."
+  }
+}

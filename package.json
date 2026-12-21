@@ -1,0 +1,29 @@
+{
+  "name": "dsh-issue-fixes",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DeepSeek Harness (DSH) 0.3 host-only issue fixes: normalize sandbox escalation arguments on tool-call block-end chunks to prevent empty-justification validation failures, and retry stream truncation failures (stream closed before response.completed or a terminal event, stream disconnected before completion, or a message consisting only of unexpected EOF) through the host's resolved retry policy on the stream-retry subpath.",
+  "type": "module",
+  "icon": "./icon.svg",
+  "exports": {
+    "./escalation-args": "./escalation-args.js",
+    "./stream-retry": "./stream-retry.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "check": "node scripts/check-manifest.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.3.0-rc.3 <0.4.0-0"
+  },
+  "license": "MIT"
+}
