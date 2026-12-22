@@ -2,12 +2,14 @@
   "name": "dsh-issue-fixes",
   "version": "0.1.0",
   "private": true,
-  "description": "DeepSeek Harness (DSH) 0.3 host-only issue fixes: normalize sandbox escalation arguments on tool-call block-end chunks to prevent empty-justification validation failures, and retry stream truncation failures (stream closed before response.completed or a terminal event, stream disconnected before completion, or a message consisting only of unexpected EOF) through the host's resolved retry policy on the stream-retry subpath.",
+  "description": "DSH 0.3 fixes for sandbox arguments, stream retries and catalog-based GPT and DeepSeek reasoning levels, with manual refresh on the Plugins page.",
   "type": "module",
   "icon": "./icon.svg",
   "exports": {
+    ".": "./lib/reasoning-levels.js",
     "./escalation-args": "./escalation-args.js",
     "./stream-retry": "./stream-retry.js",
+    "./client": "./ui/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -19,6 +21,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "engines": {

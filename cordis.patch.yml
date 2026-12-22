@@ -1,14 +1,11 @@
-# dsh-issue-fixes bundle patch.
-#
-# Mounts the host-side issue-fix subpath plugins. Each row is a separate Cordis
-# plugin entry so it can be inspected and disabled independently on the Plugins
-# page. escalation-args normalizes sandbox escalation arguments on tool-call
-# block-end chunks; stream-retry retries stream truncations through the host's
-# resolved retry policy and shared retry projection.
+# DSH discovers the refresh UI only on the bare package-name row.
 - insert:
     - id: issue-fixes-escalation-args
       name: dsh-issue-fixes/escalation-args
       config: {}
     - id: issue-fixes-stream-retry
       name: dsh-issue-fixes/stream-retry
+      config: {}
+    - id: issue-fixes-reasoning-levels
+      name: dsh-issue-fixes
       config: {}
