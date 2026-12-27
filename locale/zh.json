@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DSH 问题修复：升级参数、流重试与推理等级",
-    "description": "适用于 DSH 0.3 的三个独立插件行。工具调用块结束时补齐缺失的升级理由或移除孤立理由，保留工具自有的 justification 字段。修正已知流截断和过载分类；Retry-After 超过本次请求的 normal 策略上限时交由内置重试器本地有界退避。为匹配的 gpt-* 和 deepseek-* 模型补齐目录推理等级，保留手写档位。Ultra 使用已支持的原生等级；Persistent 需要 Responses 类路由和空闲非 off 槽位。根插件行默认每 3 天刷新 GitHub 目录，所有者可在 Plugins 详情页手动刷新两个源并查看模型数或错误。失败的源保留内存缓存。不写 profile，无第三方运行时依赖。依赖兼容的 DSH 适配器和 Remote 接口。"
+    "title": "DSH 问题修复：升级参数、流重试、glob 搜索、最近会话缓存与推理等级",
+    "description": "适用于 DSH 0.3 的四个独立插件行。补齐缺失的升级理由或移除孤立理由，保留工具自有的 justification 字段。修正已知流截断和过载分类；Retry-After 超过 normal 策略上限时交由内置重试器本地有界退避。本地内置 glob 沿用预设输出上限，把不可读子目录标为部分结果，支持超时与排除规则。最近视图可预览尾页，不单独保留实时历史流；最新历史到达前保留 DSH 加载提示。为匹配的 gpt-* 和 deepseek-* 模型补齐目录推理等级，保留手写档位；Ultra 使用已支持的原生等级，Persistent 需要 Responses 类路由和空闲非 off 槽位。根插件默认每 3 天刷新 GitHub 目录，并在 Plugins 详情页提供手动刷新。不写 profile，无第三方运行时依赖。依赖兼容的 DSH 接口。"
   }
 }

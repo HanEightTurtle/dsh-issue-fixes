@@ -26,6 +26,20 @@ Agent 的 `llm/stream` 保留原始 `providerRetryAfterMs`。在 `agent/request-
 
 两个流插件都只复制需要改动的块，原样传播下游异常和提前关闭。修复过程遇到意外错误时保留原输入，每次加载按阶段告警一次，不输出调用内容。
 
+## glob-resilient
+
+`lib/glob-resilient.js` 在 `tools/execute` 核对本次定义、当前作用域的注册和 `tool-fs-search` 活动实例。直接调用检查当前工具，PTC 程序子调用检查已注册的绑定。只有唯一匹配时才将 `effectiveConfig` 的 `rawOutputMaxBytes`、`stderrMaxBytes`、`graceMs` 交给 `runGlob`。没有预算时该函数返回 `DELEGATE`，不另猜上限。缺少定义、同名覆盖、宿主接口不兼容、远程调用或系统 `rg` 不可用均交回 DSH。插件的 `timeoutMs`、`excludes` 不作用于回退路径。
+
+从查找 `rg`、确认工作目录到搜索和排除项检查共用一次可取消的超时预算。先超时返回 `TOOL_TIMEOUT`，先取消返回 `SEARCH_ABORTED`；等待进程清理不改变原因。退出码 2 有路径时保留路径与 `incomplete`（诊断可以为空）；无路径时，仅当全部诊断明确指向搜索根以下的权限错误，才返回空的部分结果。目标缺失返回 `FS_NOT_FOUND`，非法搜索模式返回 `SEARCH_INVALID_PATTERN`，无法识别的失败返回 `SEARCH_FAILED`，不猜测被截断或本地化的诊断。
+
+接管的调用保留内置输出校验、渲染、封顶与 spill 后处理，不经过内层 `tools/execute` 包装器（如会话检查点刷新）。每次本地调用都先核对注册和预算，否则执行后无法追回越权读取或超额开销。只有出现模式错误或诊断被截断时，才用空标准输入单独检查排除项，移除被拒绝的项后最多重试一次。正常搜索不增加探测进程；调用者的错误文本不能修改有效规则。
+
+## recent-view-cache
+
+根行通过可选的 `sessions` 注入包装 `retain`，只把兼容的 `recentViews` 引用改成 `connection: false`。DSH 0.3.0-rc.3 在断开和打开前同步发布 `retainInfo`：最后一个连接释放时先用 `bufferOlder()` 裁剪空闲窗口，单独保存尾页；再次连接时只在同一绑定的冷启动空窗口恢复预览。原生 `open()`、`ready`、加载提示和最新历史替换不变，不改 `Session` 原型。其他消费者仍可自行持有连接。
+
+每个最近视图占用一个计数订阅和至多一页预览；不能等异步断开结束再保存，否则窗口已清空且旧请求可能落后于新连接。分页或跳转中不保存；重新打开尚未完成时只复用插件刚恢复的预览。最近引用归零、绑定更换或卸载时释放监听和缓存，附件草稿不受影响。缺少必要接口时按阶段告警一次，保持原生保留行为；没有会话服务不影响手动刷新入口。
+
 ## reasoning-levels
 
 **目录。** `lib/reasoning-levels.js` 只接受 Codex 的 `gpt-*` 和 DeepSeek 的 `deepseek-*.toml`。DeepSeek 只读取 `[capabilities]` 下单行内联 `reasoning` 表；`base_model` 末段须以 `deepseek-` 开头，不能覆盖主模型。先匹配完整 ID，再匹配 `/` 后的末段。目录只提供能力声明，不采用其中的指令或期限模板。Codex 目录不代表普通 OpenAI API 的所有能力。

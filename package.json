@@ -1,14 +1,15 @@
 {
   "name": "dsh-issue-fixes",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
-  "description": "DSH 0.3 fixes for sandbox arguments, stream retries and catalog-based GPT and DeepSeek reasoning levels, with manual refresh on the Plugins page.",
+  "description": "DSH 0.3 fixes for sandbox arguments, stream retries, resilient glob searches, recent-view web session caching and catalog-based GPT and DeepSeek reasoning levels, with manual refresh on the Plugins page.",
   "type": "module",
   "icon": "./icon.svg",
   "exports": {
     ".": "./lib/reasoning-levels.js",
     "./escalation-args": "./escalation-args.js",
     "./stream-retry": "./stream-retry.js",
+    "./glob-resilient": "./glob-resilient.js",
     "./client": "./ui/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",

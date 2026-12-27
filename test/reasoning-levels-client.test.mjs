@@ -1,22 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import * as modules from 'node:module'
+import { dirname, join } from 'node:path'
 import { MANUAL_REFRESH_METHOD, MANUAL_REFRESH_SERVICE } from '../lib/reasoning-levels.js'
 
-test('browser half registers the Plugins page section and calls the host refresh method', async () => {
-  let registration
-  globalThis.window = {
-    __ModuleLoader__: {
-      load(value) {
-        registration = value
-      },
-    },
-  }
+let registration
+test.before(async () => {
+  globalThis.window = { __ModuleLoader__: { load(value) { registration = value } } }
   try {
     await import('../ui/client.js')
   } finally {
     delete globalThis.window
   }
+})
+
+test('browser half registers the Plugins page section even without the optional sessions service', async () => {
   assert.ok(registration)
   const meta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(registration.id, meta.name)
@@ -91,6 +90,7 @@ test('browser half registers the Plugins page section and calls the host refresh
       },
     },
     inject(names, callback) {
+      if (names[0] === 'sessions') return { dispose() {} }
       assert.deepEqual(names, ['remote.' + MANUAL_REFRESH_SERVICE, 'slots', 'locale'])
       callback(scope)
       return Object.assign(Promise.resolve(), {
@@ -178,4 +178,149 @@ test('browser half registers the Plugins page section and calls the host refresh
   await dispose()
   assert.equal(remoteDisposed, true)
   assert.equal(uiDisposed, true)
+})
+
+function mountCache(sessions, disposeRemote = () => {}) {
+  return registration.factory(() => ({})).apply({
+    remote: { $mount: async () => disposeRemote },
+    inject(names, callback) {
+      const stop = names[0] === 'sessions' ? callback({ sessions }) : undefined
+      return { dispose() { stop?.() } }
+    },
+  })
+}
+
+test('missing session interfaces preserve native connection options and warn only once', async t => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const native = (_, options) => options
+  const sessions = { retain: native, binding: () => ({}), retainInfo: () => ({}) }
+  const dispose = await mountCache(sessions, () => { throw new Error('remote cleanup failed') })
+  const wrapped = sessions.retain
+  const options = { source: 'recentViews' }
+  assert.equal(sessions.retain('private-id', options), options)
+  assert.equal(sessions.retain('private-id', options), options)
+  assert.equal(warn.mock.callCount(), 1)
+  assert.doesNotMatch(warn.mock.calls[0].arguments.join(' '), /private-id/)
+  await assert.rejects(dispose, /remote cleanup failed/)
+  assert.equal(sessions.retain, native)
+  sessions.binding = () => assert.fail('an unloaded wrapper must stay inert')
+  assert.equal(wrapped('child', options), options)
+})
+
+test('recent pages follow retention, not the lifetime of a draft or an in-flight page request', async () => {
+  const listeners = new Set()
+  let entries
+  let counts
+  const state = { openState: 'open', loadingOlder: false, historyLoadStatus: 'idle' }
+  const binding = {
+    sessionId: 'child',
+    session: { getSnapshot: () => state, bufferOlder() { entries = entries.slice(-2) } },
+    eventSource: { getSnapshot: () => ({ entries }), replace(page) { entries = page } },
+  }
+  const sessions = {
+    retain: (_, options) => options,
+    binding: id => id === binding.sessionId ? binding : undefined,
+    retainInfo: () => ({ getSnapshot: () => counts, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) } }),
+  }
+  function publish(retainedBy, connectionCount) {
+    counts = { retainedBy, connectionCount }
+    for (const listener of listeners) listener()
+  }
+  const dispose = await mountCache(sessions)
+  for (const scenario of ['return', 'evict', 'paging', 'pendingConsumption', 'unload']) {
+    entries = [1, 2, 3]
+    state.openState = 'open'
+    state.loadingOlder = scenario === 'paging'
+    state.historyLoadStatus = scenario === 'pendingConsumption' ? 'pendingConsumption' : 'idle'
+    publish({ mainView: 1 }, 1)
+    const options = sessions.retain({ childSessionId: 'child' }, { source: 'recentViews' })
+    assert.equal(options.connection, false)
+    publish({ recentViews: 1, draft: 1 })
+    state.openState = 'cold'
+    entries = []
+    if (scenario === 'evict') publish({ draft: 1 })
+    if (scenario === 'unload') await dispose()
+    publish({ mainView: 1, recentViews: 1 }, 1)
+    assert.deepEqual(entries, scenario === 'return' ? [2, 3] : [])
+    publish({ mainView: 1 }, 1)
+    assert.equal(listeners.size, 0)
+  }
+})
+
+test('installed DSH shares the real opening and late disconnect cannot roll the cached window back', {
+  skip: !process.env.DSH_INSTALL_DIR || !modules.registerHooks,
+}, async t => {
+  const resolve = modules.createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json')).resolve
+  const dir = join(dirname(resolve('@deepseek-ai/dsh-api-session-controller/package.json')), 'lib/types/client/sessions')
+  // Keep DSH's Session, reference counting and event source; replace only browser plumbing and transport.
+  const stubs = new Map([
+    ['@deepseek-ai/dsh-client-store', `export function notifySubscribers(set){ for (const fn of set) fn() }
+      export function createSnapshotStore(state){ return { getSnapshot: () => state, set(value){ state = value } } }`],
+    ['@deepseek-ai/dsh-api-gateway/client', 'export function isRemoteFailure(){ return true }'],
+    ['../transport.js', `export class SessionEventStream {
+      constructor(remote){ this.remote = remote } open(){ return this.remote.opening }
+      dispose(){ return this.remote.teardown } bufferOlder(){}
+    }`],
+    ['../scope.js', 'export function createScope(){ return {ctx:{effect(){}},fiber:{}} } export function scopeIdentityOf(){} export function scopeOf(){}'],
+    ['./manager.js', `export class SessionManager {
+      constructor(remote){ this.remote = remote } get(){ return this.remote.session }
+      resolveTarget(id){ return id } subscribe(){} subagentAddress(){}
+    }`],
+  ])
+  const hooks = modules.registerHooks({ resolve(specifier, context, next) {
+    if (!stubs.has(specifier) || !context.parentURL?.includes('dsh-api-session-controller/lib/types/client/')) return next(specifier, context)
+    return { url: 'data:text/javascript,' + encodeURIComponent(stubs.get(specifier)), shortCircuit: true }
+  } })
+  t.after(() => hooks.deregister())
+  const { Session } = await import(join(dir, 'session.js'))
+  const { ClientSessions } = await import(join(dir, 'service.js'))
+  const remote = {}
+  const sessions = new ClientSessions({ effect() {}, reflect: { provide() {} } }, remote)
+  const session = remote.session = new Session('synthetic', remote)
+  const dispose = await mountCache(sessions)
+  t.after(dispose)
+  const show = () => sessions.retain(session.sessionId, { source: 'mainView', facets: { conversation: true } })
+  const leave = () => sessions.retain(session.sessionId, { source: 'recentViews' })
+  const put = seq => session.eventSource.replace([{ type: 'event', event: { seq, type: 'turn/start' } }], false)
+  const peek = () => session.eventSource.getSnapshot().entries[0]?.event.seq
+  let main = show()
+  await main.ready
+  put(21)
+  let recent = leave()
+  const old = Promise.withResolvers()
+  remote.teardown = old.promise
+  main.release()
+  assert.equal(session.getSnapshot().openState, 'cold')
+  assert.equal(peek(), undefined)
+  remote.teardown = undefined
+  main = show()
+  recent.release()
+  await main.ready
+  put(31)
+  recent = leave()
+  main.release()
+  old.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  const opening = Promise.withResolvers()
+  remote.opening = opening.promise
+  main = show()
+  recent.release()
+  assert.equal(peek(), 31)
+  assert.equal(session.getSnapshot().openState, 'loading')
+  recent = leave()
+  main.release()
+  main = show()
+  recent.release()
+  assert.equal(peek(), 31)
+  assert.equal(session.getSnapshot().openState, 'loading')
+  const other = sessions.retain(session.sessionId, { source: 'workspaceOperation' })
+  let ready = false
+  other.ready.then(() => { ready = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(ready, false)
+  put(32)
+  opening.resolve()
+  await Promise.all([main.ready, other.ready])
+  assert.equal(peek(), 32)
+  assert.equal(session.getSnapshot().openState, 'open')
 })

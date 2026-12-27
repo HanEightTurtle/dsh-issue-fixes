@@ -6,6 +6,9 @@
     - id: issue-fixes-stream-retry
       name: dsh-issue-fixes/stream-retry
       config: {}
+    - id: issue-fixes-glob-resilient
+      name: dsh-issue-fixes/glob-resilient
+      config: {}
     - id: issue-fixes-reasoning-levels
       name: dsh-issue-fixes
       config: {}
