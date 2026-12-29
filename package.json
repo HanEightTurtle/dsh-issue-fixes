@@ -1,16 +1,20 @@
 {
   "name": "dsh-issue-fixes",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
-  "description": "DSH 0.3 fixes for sandbox arguments, stream retries, resilient glob searches, recent-view web session caching and catalog-based GPT and DeepSeek reasoning levels, with manual refresh on the Plugins page.",
+  "description": "DSH 0.3 fixes for sandbox arguments, retries, local search, recent sessions and model reasoning levels, with independent settings and cache entries.",
   "type": "module",
   "icon": "./icon.svg",
   "exports": {
-    ".": "./lib/reasoning-levels.js",
+    ".": "./reasoning-levels.js",
     "./escalation-args": "./escalation-args.js",
     "./stream-retry": "./stream-retry.js",
     "./glob-resilient": "./glob-resilient.js",
-    "./client": "./ui/client.js",
+    "./reasoning-levels": "./reasoning-levels.js",
+    "./reasoning-levels/locale/*.json": "./locale/reasoning-levels/*.json",
+    "./recent-view-cache": "./recent-view-cache.js",
+    "./settings": "./settings.js",
+    "./client": "./ui/settings/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
@@ -22,9 +26,6 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web"
     }
   },
   "engines": {

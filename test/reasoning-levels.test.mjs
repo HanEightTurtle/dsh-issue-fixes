@@ -216,7 +216,7 @@ function makeCtx(adapter, { prompt = true } = {}) {
     logger: { warn(message) { warnings.push(message) } },
   }
   return { ctx, registration, emitted, warnings, promptContexts, provided, listeners,
-    refresh: () => provided.get(MANUAL_REFRESH_SERVICE).refresh() }
+    refresh: () => provided.get('issueFixesReasoningCatalog').refresh() }
 }
 
 function applyOptions(overrides = {}) {
@@ -224,13 +224,20 @@ function applyOptions(overrides = {}) {
     sourceUrl: OPENAI_URL,
     deepseekSourceUrl: DEEPSEEK_DIR_URL,
     refreshIntervalMs: 60_000,
+    reasoningModels: { 'openai-beta': [
+      'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6-luna', 'gpt-completion',
+      'deepseek-flash', 'jws-ds/deepseek-v4.1-flash-1214',
+    ] },
     ...overrides,
   }
 }
 
-test('package root export forwards the plugin shape', async () => {
+test('package root preserves the legacy reasoning row and its subpath is an alias', async () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  const entry = await import(new URL('../' + pkg.exports['.'], import.meta.url).href)
+  const root = await import(new URL('../' + pkg.exports['.'], import.meta.url).href)
+  assert.equal(root.name, 'issue-fixes-reasoning-levels')
+  assert.equal(root.apply, apply)
+  const entry = await import(new URL('../' + pkg.exports['./reasoning-levels'], import.meta.url).href)
   assert.equal(entry.name, 'issue-fixes-reasoning-levels')
   assert.deepEqual(entry.inject, ['llm'])
   assert.equal(typeof entry.apply, 'function')
@@ -354,18 +361,15 @@ test('decorateModelInfo and translateReasoningEffort work on pure plans', () => 
   assert.equal(translateReasoningEffort(options, undefined), options)
 })
 
-test('guidanceFor returns fixed guidance only for Ultra and Persistent selections', () => {
-  assert.match(guidanceFor({ model: { current: () => ({ reasoningEffort: 'ultra' }) } }), /Ultra mode is active/)
-  assert.match(guidanceFor({ options: { reasoningEffort: 'persistent' } }), /Persistent mode is active/)
-  assert.match(guidanceFor({
-    modelSelection: { reasoningEffort: 'ultra' },
-    agent: { model: { current: () => ({ reasoningEffort: 'low' }) } },
-  }), /Ultra mode is active/)
-  assert.equal(guidanceFor({
-    modelSelection: { reasoningEffort: 'low' },
-    agent: { model: { current: () => ({ reasoningEffort: 'persistent' }) } },
-  }), '')
-  assert.equal(guidanceFor({ model: { current: () => ({ reasoningEffort: 'high' }) } }), '')
+test('guidance requires an extra owned by the selected provider and model', () => {
+  const selection = { provider: 'p', model: 'm', reasoningEffort: 'ultra' }
+  const plan = (provider, model) => provider === 'p' && model === 'm' ? { extra: new Map([['ultra', 'high']]) } : undefined
+  assert.match(guidanceFor({ model: { current: () => selection } }, plan), /Ultra mode is active/)
+  assert.match(guidanceFor({ options: selection }, plan), /Ultra mode is active/)
+  for (const change of [{ provider: 'other' }, { model: 'local-qwen' }, { reasoningEffort: 'persistent' }, { reasoningEffort: 'high' }]) {
+    assert.equal(guidanceFor({ modelSelection: { ...selection, ...change }, agent: { options: selection } }, plan), '')
+  }
+  assert.equal(guidanceFor({ modelSelection: selection }), '')
   assert.equal(guidanceFor(undefined), '')
 })
 
@@ -505,16 +509,16 @@ test('apply preserves manual reasoning levels and only appends source extras', a
       assert.notEqual(adapter.prepareCall, originalPrepareCall)
       await refresh()
       assert.equal(promptContexts.length, 1)
-      assert.match(promptContexts[0].text({ agent: { model: { current: () => ({ reasoningEffort: 'persistent' }) } } }), /Persistent mode is active/)
+      const route = { provider: 'openai-beta', model: 'gpt-6.3-astra' }
+      const agent = { model: { current: () => ({ ...route, reasoningEffort: 'persistent' }) } }
+      assert.match(promptContexts[0].text({ agent }), /Persistent mode is active/)
       assert.equal(promptContexts[0].text({
-        agent: { model: { current: () => ({ reasoningEffort: 'persistent' }) } },
-        modelSelection: { reasoningEffort: 'low' },
+        agent, modelSelection: { ...route, reasoningEffort: 'low' },
       }), '')
       assert.match(promptContexts[0].text({
-        agent: { model: { current: () => ({ reasoningEffort: 'low' }) } },
-        modelSelection: { reasoningEffort: 'ultra' },
+        agent, modelSelection: { ...route, reasoningEffort: 'ultra' },
       }), /Ultra mode is active/)
-      assert.equal(promptContexts[0].text({ agent: { model: { current: () => ({ reasoningEffort: 'low' }) } } }), '')
+      assert.equal(promptContexts[0].text({ agent, modelSelection: { ...route, model: 'deepseek-flash', reasoningEffort: 'ultra' } }), '')
 
       const astra = await registration.adapter.resolveModel('openai-beta', 'gpt-6.3-astra')
       assert.deepEqual(astra.reasoning.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
@@ -613,24 +617,233 @@ test('manual levels never lend off to Persistent, even when it is the only free 
   })
 })
 
-test('only changed routes are notified and explicit reasoning opt-outs survive refresh and unload', async () => {
+test('only changed routes are notified, manual opt-outs survive by default, and explicit on overrides them', async () => {
   const model = 'gpt-6.3-astra'
   const { adapter } = makeAdapter([{ id: model }], { disabled: { modelOverrides: { [model]: { reasoningEfforts: false } } } })
-  const { ctx, refresh, emitted } = makeCtx(adapter)
-  ctx.llm.adapters.set('disabled', { adapter })
-  ctx.llm.adapters.set('other', makeAdapter([{ id: 'unknown' }]))
-  ctx.llm.adapters.set('manual', makeAdapter([{ id: 'deepseek-flash', manualLevels: ['low'] }]))
   const { fetchImpl } = sourceFetch()
   await withFetch(fetchImpl, async () => {
-    const dispose = apply(ctx, applyOptions())
+    const first = makeCtx(adapter)
+    first.ctx.llm.adapters.set('disabled', { adapter })
+    first.ctx.llm.adapters.set('other', makeAdapter([{ id: 'unknown' }]))
+    first.ctx.llm.adapters.set('manual', makeAdapter([{ id: 'deepseek-flash', manualLevels: ['low'] }]))
+    const dispose = apply(first.ctx, applyOptions())
     try {
-      await refresh()
-      await refresh()
+      await first.refresh()
+      await first.refresh()
       assert.equal((await adapter.resolveModel('disabled', model)).reasoning, undefined)
       assert.equal((await adapter.prepareCall('disabled', model)).model.reasoning, undefined)
-      assert.deepEqual(emitted, [['llm/models-updated', 'openai-beta']])
+      assert.deepEqual(first.emitted, [['llm/models-updated', 'openai-beta']])
     } finally { dispose() }
-    assert.deepEqual(emitted, Array(2).fill(['llm/models-updated', 'openai-beta']))
+    assert.deepEqual(first.emitted, Array(2).fill(['llm/models-updated', 'openai-beta']))
+
+    const explicit = makeCtx(adapter)
+    explicit.ctx.llm.adapters.set('disabled', { adapter })
+    const disposeExplicit = apply(explicit.ctx, applyOptions({ reasoningModels: { disabled: { [model]: 'on' } } }))
+    try {
+      await explicit.refresh()
+      assert.ok((await adapter.resolveModel('disabled', model)).reasoning.efforts.some(effort => effort.id === 'ultra'))
+    } finally { disposeExplicit() }
+  })
+})
+
+test('catalog matching is by name on compatible routes with per-model on/off overrides', async () => {
+  const model = 'gpt-6.3-astra'
+  const { adapter, descriptors, seen } = makeAdapter([
+    { id: model, manualLevels: ['high'] }, { id: `lab/${model}` },
+    { id: `claude/${model}`, api: 'anthropic-messages' }, { id: `proxy/${model}`, api: 'unknown-responses' },
+    { id: `disabled/${model}` }, { id: `compat/${model}`, api: 'openai-completions' },
+  ], {
+    openai: { provider: 'openai' }, 'openai-codex': { provider: 'openai-codex', baseURL: 'http://localhost:1234/v1' },
+    local: { models: [{ id: `disabled/${model}`, reasoningEfforts: false }] },
+  })
+  descriptors.get(`compat/${model}`).compat = { supportsReasoningEffort: false }
+  const { ctx, promptContexts, refresh, emitted, warnings } = makeCtx(adapter)
+  for (const provider of ['openai', 'openai-codex', 'local']) ctx.llm.adapters.set(provider, { adapter })
+  await withFetch(sourceFetch().fetchImpl, async () => {
+    const dispose = apply(ctx, applyOptions({
+      reasoningModels: {
+        local: { [`disabled/${model}`]: 'on', [`compat/${model}`]: 'on' },
+        invalid: [false],
+      },
+    }))
+    try {
+      await refresh()
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0], /reasoningModels/)
+      assert.deepEqual(emitted, [
+        ['llm/models-updated', 'openai-beta'],
+        ['llm/models-updated', 'openai'],
+        ['llm/models-updated', 'openai-codex'],
+        ['llm/models-updated', 'local'],
+      ])
+      const guidance = (provider, id) => promptContexts[0].text({ modelSelection: { provider, model: id, reasoningEffort: 'ultra' } })
+      assert.match(guidance('openai', model), /Ultra mode/)
+      assert.match(guidance('local', `lab/${model}`), /Ultra mode/)
+      for (const provider of ['local', 'openai-codex', 'openai-beta']) {
+        assert.match(guidance(provider, model), /Ultra mode/)
+        assert.deepEqual((await adapter.resolveModel(provider, model)).reasoning.efforts.map(e => e.id),
+          ['high', 'ultra', 'persistent'])
+      }
+      for (const id of [`claude/${model}`, `proxy/${model}`, `compat/${model}`]) {
+        assert.equal((await adapter.prepareCall('local', id)).model.reasoning, undefined)
+        assert.equal(guidance('local', id), '')
+      }
+      assert.ok((await adapter.prepareCall('local', `disabled/${model}`)).model.reasoning.efforts.length > 0)
+      await collect(adapter.stream({ provider: 'openai', model: `lab/${model}` }))
+      assert.equal(seen.at(-1).reasoningEffort, 'low')
+      await collect(adapter.stream({ provider: 'local', model: `lab/${model}` }))
+      assert.equal(seen.at(-1).reasoningEffort, 'low')
+      ctx.llm.adapters.delete('local')
+      assert.equal(guidance('local', `lab/${model}`), '')
+    } finally { dispose() }
+  })
+})
+
+test('disabled automatic refresh makes no startup requests or timers, including after a manual refresh', async t => {
+  const delays = []
+  t.mock.method(globalThis, 'setTimeout', (_, delay) => { delays.push(delay) })
+  const { fetchImpl, calls } = sourceFetch()
+  await withFetch(fetchImpl, async () => {
+    for (const autoRefresh of [false, 'false']) {
+      calls.length = 0
+      const { ctx, refresh, warnings } = makeCtx(makeAdapter([]).adapter)
+      const dispose = apply(ctx, applyOptions({ autoRefresh }))
+      try {
+        assert.equal(calls.length, 0)
+        assert.equal(warnings.length, autoRefresh === false ? 0 : 1)
+        assert.equal((await refresh()).ok, true)
+        assert.equal(calls.length, 4)
+        assert.deepEqual(delays, [])
+      } finally { dispose() }
+    }
+  })
+})
+
+test('model listing keeps failed providers distinct from empty ones and redacts errors', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected network request'))
+  const { ctx, provided, warnings } = makeCtx(makeAdapter([]).adapter)
+  ctx.llm.listProviders = () => [{ id: 'bad', name: 'Failed' }, { id: 'empty' }, { id: 'healthy' }]
+  ctx.llm.listModels = async provider => {
+    if (provider === 'bad') throw new Error('private token in provider response')
+    return provider === 'healthy' ? [{ id: 'local-model' }] : []
+  }
+  t.after(apply(ctx, applyOptions({ autoRefresh: false })))
+  const service = provided.get('issueFixesReasoningCatalog')
+  const listed = await service.listModels()
+  assert.equal(listed.ok, true)
+  const { providers } = listed.value
+  assert.deepEqual(providers.map(provider => provider.id), ['bad', 'healthy'])
+  assert.deepEqual(providers[0].models, [])
+  assert.match(providers[0].error, /could not load models/i)
+  assert.equal(providers[1].models[0].id, 'local-model')
+  ctx.llm.listProviders = () => [{ id: 'bad' }]
+  assert.ok((await service.listModels()).value.providers[0].error)
+  assert.equal(warnings.length, 1)
+  ctx.llm.listProviders = () => { throw new Error('private token in provider list') }
+  const failed = await service.listModels()
+  assert.equal(failed.code, 'list-failed')
+  assert.doesNotMatch(JSON.stringify({ listed, failed, warnings }), /private token/)
+})
+
+test('installed Cordis reload keeps the manual catalog only for the same host and sources', {
+  skip: !process.env.DSH_INSTALL_DIR && 'DSH_INSTALL_DIR is not set',
+}, async t => {
+  const resolve = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json')).resolve
+  const { Context } = await import(resolve('@deepseek-ai/cordis'))
+  const plugin = await import('dsh-issue-fixes')
+  const provider = 'openai-beta'
+  const model = 'gpt-6.3-astra'
+  const manual = applyOptions({ autoRefresh: false, reasoningModels: {} })
+  const mount = async () => {
+    const ctx = new Context()
+    t.after(() => ctx.fiber.dispose())
+    const { adapter } = makeAdapter([{ id: model }])
+    ctx.provide('llm', { adapters: new Map([[provider, { adapter }]]) })
+    ctx.provide('systemPrompt', { context: () => () => {} })
+    const events = []
+    ctx.on('llm/models-updated', id => events.push(id))
+    const fiber = await ctx.plugin(plugin, manual)
+    const service = () => ctx.get('issueFixesReasoningCatalog')
+    return { adapter, events, fiber, service, size: async () => (await service().listModels()).value.catalogSize }
+  }
+  const { fetchImpl, calls } = sourceFetch()
+  await withFetch(fetchImpl, async () => {
+    const { adapter, events, fiber, service, size } = await mount()
+    assert.equal((await service().refresh()).ok, true)
+    const initial = await size()
+    assert.ok(initial > 0)
+    const updated = choice => fiber.update({ ...manual, reasoningModels: { [provider]: { [model]: choice } } }, true)
+    await updated('off')
+    assert.equal(await size(), initial)
+    assert.equal((await adapter.resolveModel(provider, model)).reasoning, undefined)
+    await updated('on')
+    assert.ok((await adapter.resolveModel(provider, model)).reasoning.efforts.some(e => e.id === 'ultra'))
+    assert.deepEqual(events, [provider, provider, provider])
+    const otherHost = await mount()
+    assert.equal(await otherHost.size(), 0)
+    assert.equal(calls.length, 4)
+    for (const field of ['sourceUrl', 'deepseekSourceUrl']) {
+      await fiber.update({ ...manual, [field]: manual[field] + '?changed' }, true)
+      assert.equal(await size(), 0)
+      await fiber.update(manual, true)
+      assert.equal(await size(), 0)
+      assert.equal((await service().refresh()).ok, true)
+    }
+    assert.equal(calls.length, 12)
+  })
+})
+
+test('a stopped refresh cannot overwrite restored catalogs or leave a timer running', async t => {
+  const { ctx, refresh, provided } = makeCtx(makeAdapter([]).adapter)
+  const pending = Promise.withResolvers()
+  const { fetchImpl } = sourceFetch()
+  let blocked = false
+  let signal
+  const timers = new Set()
+  t.mock.method(globalThis, 'setTimeout', callback => { timers.add(callback); return callback })
+  t.mock.method(globalThis, 'clearTimeout', callback => timers.delete(callback))
+  await withFetch((url, options) => {
+    if (!blocked || url !== OPENAI_URL) return fetchImpl(url)
+    signal = options.signal
+    return pending.promise
+  }, async () => {
+    const size = async () => (await provided.get('issueFixesReasoningCatalog').listModels()).value.catalogSize
+    const stop = apply(ctx, applyOptions())
+    await refresh()
+    const initial = await size()
+    assert.equal(timers.size, 1)
+    stop()
+    assert.equal(timers.size, 0)
+    blocked = true
+    const stopNext = apply(ctx, applyOptions())
+    const late = refresh()
+    stopNext()
+    assert.equal(signal.aborted, true)
+    const dispose = apply(ctx, applyOptions({ autoRefresh: false }))
+    try {
+      pending.resolve(Response.json({ models: [CODEX_DOCUMENT.models[0]] }))
+      assert.equal((await late).ok, false)
+      assert.equal(await size(), initial)
+      assert.equal(timers.size, 0)
+    } finally { dispose() }
+  })
+})
+
+test('a failed catalog file cancels sibling downloads before a reload can orphan them', async t => {
+  const { ctx, refresh } = makeCtx(makeAdapter([]).adapter)
+  const { fetchImpl } = sourceFetch()
+  let sibling
+  await withFetch((url, { signal }) => {
+    if (url === DEEPSEEK_FLASH_URL) return new Response(null, { status: 503 })
+    if (url !== DEEPSEEK_PRO_URL) return fetchImpl(url)
+    sibling = signal
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  }, async () => {
+    t.after(apply(ctx, applyOptions({ autoRefresh: false })))
+    const result = await refresh()
+    assert.equal(result.sources.openai.ok, true)
+    assert.equal(result.sources.deepseek.ok, false)
+    assert.equal(sibling.aborted, true)
   })
 })
 
@@ -708,6 +921,55 @@ test('prepared dispatch keeps a private descriptor across refresh, replacement, 
   })
 })
 
+test('installed pi-ai matches catalog names on the local gateway while leaving Claude unchanged', {
+  skip: !process.env.DSH_INSTALL_DIR && 'DSH_INSTALL_DIR is not set',
+}, async () => {
+  const root = process.env.DSH_INSTALL_DIR
+  const resolve = createRequire(join(root, 'package.json')).resolve
+  const { Context } = await import(resolve('@deepseek-ai/cordis'))
+  const pi = await import(resolve('@deepseek-ai/dsh-llm-pi-ai'))
+  const { streamSimple } = await import(join(root, 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js'))
+  const ctx = new Context()
+  const adapters = new Map()
+  ctx.provide('llm', {
+    adapters, registerModelDiscovery() {}, registerConfigurableProviders() { return () => {} },
+    registerAdapter(names, adapter) { for (const id of names) adapters.set(id, { adapter }) },
+  })
+  ctx.provide('systemPrompt', { context: () => () => {} })
+  const model = 'gpt-6.3-astra'
+  const alias = `lab/${model}`
+  const claude = 'claude-sonnet-4-6'
+  try {
+    await ctx.plugin(pi, { providers: {
+      offline: { api: 'openai-completions', baseURL: 'http://localhost:1234/v1', models: [
+        { id: alias, reasoningEfforts: false }, { id: model },
+      ] },
+      messages: { api: 'anthropic-messages', baseURL: 'https://example.invalid', models: [
+        { id: claude, reasoningEfforts: { low: 'low', high: 'high' } },
+      ] },
+    } })
+    const { adapter } = adapters.get('offline')
+    const original = await adapter.resolveModel('messages', claude)
+    const payloads = []
+    adapter.current().models.streamSimple = (selected, context, options) => streamSimple(selected, context, {
+      ...options, apiKey: 'mock', fetch: () => assert.fail('unexpected network request'),
+      onPayload(payload) { payloads.push([payload.model, payload.reasoning_effort]); throw new Error('offline capture') },
+    })
+    await withFetch(sourceFetch().fetchImpl, async () => {
+      await ctx.plugin(await import('dsh-issue-fixes'), applyOptions({ reasoningModels: { offline: [model] } }))
+      await ctx.plugin(await import('../lib/settings.js'))
+      await ctx.get(MANUAL_REFRESH_SERVICE).refresh()
+      assert.deepEqual((await adapter.prepareCall('messages', claude)).model, original)
+      assert.ok((await adapter.resolveModel('offline', alias)).reasoning.efforts.some(e => e.id === 'low'))
+      for (const id of [alias, model]) {
+        const call = await adapter.prepareCall('offline', id)
+        await collect(call.stream({ provider: 'offline', model: id, messages: [{ role: 'user', content: [{ type: 'text', text: 'test' }] }] }))
+      }
+      assert.deepEqual(payloads, [[alias, 'low'], [model, 'low']])
+    })
+  } finally { await ctx.fiber.dispose() }
+})
+
 test('installed Cordis unloads the bundle while prepared pi-ai Responses payloads stay isolated', {
   skip: !process.env.DSH_INSTALL_DIR && 'DSH_INSTALL_DIR is not set',
 }, async () => {
@@ -715,6 +977,7 @@ test('installed Cordis unloads the bundle while prepared pi-ai Responses payload
   const resolve = createRequire(join(root, 'package.json')).resolve
   const { Context } = await import(resolve('@deepseek-ai/cordis'))
   const plugin = await import('dsh-issue-fixes')
+  const settingsPlugin = await import('../lib/settings.js')
   const { PiAiAdapter } = await import(resolve('@deepseek-ai/dsh-llm-pi-ai'))
   const { streamSimple } = await import(join(root, 'node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js'))
   const provider = 'openai-beta'
@@ -743,6 +1006,7 @@ test('installed Cordis unloads the bundle while prepared pi-ai Responses payload
   await withFetch(fetchImpl, async () => {
     try {
       const fiber = await ctx.plugin(plugin, applyOptions())
+      await ctx.plugin(settingsPlugin)
       const service = ctx.get(MANUAL_REFRESH_SERVICE)
       await service.refresh()
       const normal = await adapter.prepareCall(provider, model)
@@ -846,7 +1110,7 @@ test('apply fails open when the adapter registry or pi-ai descriptor shape is un
   })
 })
 
-test('apply exposes one manual refresh service and reports each source result', async () => {
+test('apply exposes the catalog service for the settings host and reports each source result', async () => {
   const { adapter } = makeAdapter([{ id: 'gpt-6.3-astra' }, { id: 'deepseek-flash' }])
   const state = { failOpenai: false, document: CODEX_DOCUMENT }
   const { fetchImpl } = sourceFetch({
@@ -859,19 +1123,20 @@ test('apply exposes one manual refresh service and reports each source result', 
     const { ctx, registration, emitted, warnings, provided } = makeCtx(adapter)
     const dispose = apply(ctx, applyOptions())
     try {
-      const service = provided.get(MANUAL_REFRESH_SERVICE)
+      const service = provided.get('issueFixesReasoningCatalog')
       assert.ok(service)
       await service.refresh()
       assert.equal(typeof service.refresh, 'function')
-      assert.equal(service.typertRemote.service, service)
-      assert.equal(service.typertRemote.serviceKey, MANUAL_REFRESH_SERVICE)
-      assert.equal(service.typertRemote.namespace, MANUAL_REFRESH_SERVICE)
-      const marker = Object.getOwnPropertyDescriptor(
-        Object.getPrototypeOf(service),
-        '@deepseek-ai/dsh-typert-protocol/remote-methods',
-      )
-      assert.equal(marker.value.version, 1)
-      assert.deepEqual(marker.value.methods.map(method => method.method), [MANUAL_REFRESH_METHOD])
+      ctx.llm.adapters.set('empty', { adapter: makeAdapter([]).adapter })
+      const listed = await service.listModels()
+      assert.equal(listed.ok, true)
+      assert.deepEqual(listed.value.providers.map(item => item.id), ['openai-beta'])
+      const provider = listed.value.providers.find(item => item.id === 'openai-beta')
+      assert.equal(provider.name, 'openai-beta')
+      assert.deepEqual(provider.models.map(model => [model.id, model.matched, model.levels.includes('ultra')]), [
+        ['gpt-6.3-astra', 'gpt-6.3-astra', true],
+        ['deepseek-flash', 'deepseek-flash', false],
+      ])
 
       const first = service.refresh()
       const second = service.refresh()
@@ -921,7 +1186,7 @@ test('apply exposes one manual refresh service and reports each source result', 
       assert.ok(cached.reasoning.efforts.some(effort => effort.id === 'ultra'))
 
       dispose()
-      assert.equal(provided.has(MANUAL_REFRESH_SERVICE), false)
+      assert.equal(provided.has('issueFixesReasoningCatalog'), false)
     } finally {
       dispose()
     }

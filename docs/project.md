@@ -1,21 +1,26 @@
-# 配置与验证
+# Configuration and verification
 
-[文档索引](README.md) · [安装与使用](../README.md)
+[Documentation index](README.md) · [Installation and usage](../README.md)
 
-`package.json` 的 `engines` 和 `exports` 定义兼容范围及入口，`cordis.patch.yml` 分别挂载三个 Host 子路径和带 Web 入口的根包。运行时只使用宿主提供的服务、事件和平台内置 API，不依赖其它安装包，不写配置或持久化目录。修改入口或行为时同步清单、挂载、两种语言的说明和[运行边界](limitations.md)。
+`package.json` defines compatibility and exports. `cordis.patch.yml` declares six component subpaths: `escalation-args`, `stream-retry`, `glob-resilient`, `recent-view-cache`, `reasoning-levels` and `settings`. Only the cache and settings own [Web entries](limitations.md#web-entries). Runtime code uses host-provided services and events plus platform built-ins. Keep the root and Web manifests, mounts, English and Chinese resources, [usage](../README.md) and [runtime boundaries](limitations.md) in sync.
 
-## 配置
+## Configuration
 
-根行 `issue-fixes-reasoning-levels` 接受 `sourceUrl`、`deepseekSourceUrl` 与 `refreshIntervalMs`：`sourceUrl` 指向 Codex JSON，`deepseekSourceUrl` 指向 GitHub contents 格式的 DeepSeek 目录；`refreshIntervalMs` 是 `1` 至 `2147483647` 的整数毫秒数，缺省 3 天；超界或非整数告警并回退到默认值，避免 Node 将溢出值安排为 1 毫秒。
+Overrides should target the stable [row IDs](../README.md). Cordis treats a supplied `name` as an exact assertion. The reasoning row retains `name: dsh-issue-fixes`, so existing root overrides need no migration. If a hand-written override names `dsh-issue-fixes/reasoning-levels`, the package root for settings, or a `file:` URL for either Web component, remove just that `name` before upgrading. Keep the ID and override fields. Stop if Loader reports a name mismatch: a skipped override can restore default network access. This check costs nothing for ID-only overrides and must precede the first startup fetch.
 
-`issue-fixes-glob-resilient` 接受 `timeoutMs`（正整数毫秒，缺省跟随内置 `glob` 声明，默认 30000，上限同 Node 定时器）和 `excludes`（非空字符串 glob 列表，缺省空；缺少前导 `!` 时自动补齐）。非法超时回退到内置预算，排除项逐条处理，保留有效项并按类别告警一次。回退条件见 [glob 运行边界](limitations.md#glob-resilient)。
+Open **Plugins → dsh-issue-fixes → Fix settings**. The two tabs save independently through `configEditor.editRow` with the current row’s other fields preserved. The editor normally writes the active profile patch. An existing home-level configuration override redirects the write to the shared home patch, potentially affecting other profiles. The page warns before saving: this adds one line for ordinary profiles, but notice after a shared write would be too late. No plugin writes patch files directly.
 
-## 验证流程
+- **Reasoning levels**: `reasoningModels` stores provider → model ID → `"on"`/`"off"` (legacy model-ID lists accepted; no wildcards). Confirm gateway support before forcing levels on. **Restore all defaults** clears model overrides. `autoRefresh` defaults to on only when absent; non-booleans warn and stay off, including in the editor. Off skips startup and scheduled requests; manual refresh still contacts the sources without scheduling a timer. Advanced fields: `sourceUrl` (Codex JSON), `deepseekSourceUrl` (GitHub contents directory) and `refreshIntervalMs` (integer 1–2147483647 ms, default 3 days; invalid values warn and revert to default). See [routing boundaries](limitations.md#reasoning-levels).
+- **glob-resilient**: corresponds to the `issue-fixes-glob-resilient` row. `timeoutMs` is a positive integer in milliseconds (page shows the 30000 default; empty follows the built-in tool declaration, capped by the Node timer limit), and `excludes` is one non-empty glob per line (a missing leading `!` is added automatically and appended as a negated glob; default empty). Both fields offer restore-default. Invalid timeouts fall back to the built-in budget; excluded patterns are processed one by one, keeping valid entries and warning once per category. See [glob and grep runtime boundaries](limitations.md#glob-resilient).
 
-常规路径：运行 `npm run check` 检查导出、挂载、资源和语法；再运行 `npm test` 检查四个插件行、glob 包装和手动刷新界面。测试使用内存数据和离线响应，不依赖真实服务、会话或凭据。任一步失败即停止。成本是本地检查时间；等到安装后再发现请求行为变化，可能已经影响正在运行的会话。
+`recent-view-cache`, `stream-retry`, and `escalation-args` have switches but no tabs. Disabling `issue-fixes-settings` stops the page and remote service without touching those switches or the reasoning catalog.
 
-| 特殊情况 | 在常规路径上增加的验证与停止条件 | 普通用户的成本；能否等到故障后再做 |
+## Verification workflow
+
+Regular path: run `npm run check` to verify exports, mounts, resources, and syntax; then run `npm test` to cover each feature row, the search wrappers, input-only tabs, reasoning/glob settings saves, model listing and empty-provider filtering, recent-session cache toggling by row, restore-default controls, and the manual refresh UI. Tests use in-memory data, offline responses, and a fake configuration editor; they start no real service and read no real sessions or credentials. Stop if either step fails. The cost is local check time; discovering request behavior changes only after installation could already affect a running session.
+
+| Special case | Additional verification and stop condition on the regular path | Cost for ordinary users; can it wait until failure appears? |
 | --- | --- | --- |
-| 适配器或宿主版本变化 | 设置 `DSH_INSTALL_DIR` 为 DSH CLI 安装目录，用支持 `node:module.registerHooks` 的 Node 运行相同测试。确认 Cordis / pi-ai 卸载与请求隔离、原生及 PTC 搜索授权和预算、真实 Session 引用与异步打开用例通过。缺少安装目录或相应 API 时有用例跳过，不能据此宣称宿主兼容。 | 仅测试时加载宿主包；不能等到真实请求被改变后才核对。 |
-| 运行时或界面变化 | 在获准的环境加载后，检查四个插件行、模型选择器、手动刷新进度和逐源反馈；确认 glob 区分根路径失败和不可读子目录，切回最近会话预览可见、最新历史到达才就绪，重连不因最近视图额外订阅。切换根行，确认其界面、最近会话缓存与额外档位移除、其它三行仍可用。异常时按插件名和阶段检查脱敏警告，停止交付。 | 仅验收时需要实际宿主；离线检查无法代替交互验证。 |
-| 仅文档或测试变化 | 不增加宿主加载步骤；核对文档链接和双语说明即可。 | 不打断会话；运行时没有变化，可留到下次运行时变更再验收。 |
+| Adapter or host version change | Set `DSH_INSTALL_DIR` to the DSH CLI installation directory and run the same tests with a Node version supporting `node:module.registerHooks`. Confirm Cordis / pi-ai unload and request isolation, Claude native levels, name-matched local models and per-model gateway overrides, native and PTC search authorization and budgets, and real Session reference and async-open cases pass. Cases skip when the installation directory or required APIs are missing; do not claim host compatibility from a skip. | Loads host packages only during tests; cannot wait until real requests have changed. |
+| Runtime or UI change | In an approved environment, check that **Components** shows six switches with package subpaths and a distinct **Reasoning levels** row, not another bundle title. Check both languages and the two settings tabs. Toggle cache and settings independently, including across reconnects. Verify manual refresh, a failed provider, and saving overrides with automatic refresh off. Check restore-default, delayed save, the write scope and unrelated values. Compare grep fallback and partial results with root errors. Returning to a recent Session must show its preview but wait for fresh history before ready. Stop on any discrepancy and inspect redacted warnings. | Actual host required for acceptance only; offline checks cannot replace interaction. |
+| Documentation or test changes only | No host loading step; check documentation links and both locales. | Does not interrupt sessions; runtime is unchanged and can wait for the next runtime change. |

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DSH issue fixes: tool arguments, retries, glob searches, recent views and reasoning levels",
-    "description": "Four independently switchable plugin rows for DSH 0.3. Repairs missing or orphan sandbox justifications while preserving a tool's own justification field. Reclassifies known stream interruptions and overload errors, and allows bounded backoff when Retry-After exceeds the normal policy. Local built-in glob respects preset output limits, reports unreadable subtrees as partial results, and supports timeouts and exclusions. Recent views can preview the last page without holding a live history stream. DSH still indicates loading until fresh history arrives. Adds catalog reasoning levels for matched gpt-* and deepseek-* models without replacing manual levels; Ultra uses a supported native effort, Persistent needs a Responses route and a spare non-off level. The root plugin refreshes both GitHub catalogs every three days or on demand from its Plugins page. No profile writes or third-party runtime dependencies. Requires compatible DSH interfaces."
+    "title": "DSH issue fixes",
+    "description": "Repairs sandbox arguments and retries, improves local glob and grep, caches recent session previews and adds model reasoning levels. Use Components to switch features independently and Fix settings to adjust model overrides, catalog refresh, search timeouts and exclusions. By default, Reasoning levels fetches catalogs at startup and every 3 days. DSH saves to the active profile or an existing shared home override."
   }
 }

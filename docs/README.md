@@ -1,5 +1,5 @@
-# 文档索引
+# Documentation index
 
-- [安装与使用](../README.md)：插件行、模型设置和手动刷新入口。
-- [项目约定](project.md)：配置范围、验证流程和验收条件。
-- [运行边界](limitations.md)：[工具参数](limitations.md#escalation-args)、[流与重试策略](limitations.md#stream-retry)、[glob 包装](limitations.md#glob-resilient)、[最近会话缓存](limitations.md#recent-view-cache)、[目录、请求隔离与浏览器入口](limitations.md#reasoning-levels)。
+- [Installation and usage](../README.md): plugin rows, model settings, and the manual refresh entry.
+- [Configuration and verification](project.md): row identity, upgrade compatibility, profile and shared home saves, verification workflow, and acceptance criteria.
+- [Runtime boundaries](limitations.md): [tool arguments](limitations.md#escalation-args), [stream and retry policy](limitations.md#stream-retry), [glob and grep wrappers](limitations.md#glob-resilient), [recent-session cache](limitations.md#recent-view-cache), [catalogs and request isolation](limitations.md#reasoning-levels), and [Web entries](limitations.md#web-entries).

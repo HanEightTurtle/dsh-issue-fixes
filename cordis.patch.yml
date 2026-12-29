@@ -1,4 +1,3 @@
-# DSH discovers the refresh UI only on the bare package-name row.
 - insert:
     - id: issue-fixes-escalation-args
       name: dsh-issue-fixes/escalation-args
@@ -9,6 +8,23 @@
     - id: issue-fixes-glob-resilient
       name: dsh-issue-fixes/glob-resilient
       config: {}
+    - id: issue-fixes-recent-view-cache
+      name: dsh-issue-fixes/recent-view-cache
+      config: {}
+    # The Components list reads the inserted subpath's own title and description.
+    - id: issue-fixes-reasoning-compat
+      name: cordis:group
+      group: true
+      config:
+        - id: issue-fixes-reasoning-levels
+          name: dsh-issue-fixes/reasoning-levels
+          config: {}
+    - id: issue-fixes-settings
+      name: dsh-issue-fixes/settings
+      config: {}
+# Keep the same module under its original name for existing name-qualified overrides.
+- id: issue-fixes-reasoning-compat
+  config:
     - id: issue-fixes-reasoning-levels
       name: dsh-issue-fixes
       config: {}

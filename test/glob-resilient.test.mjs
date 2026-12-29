@@ -7,10 +7,12 @@ import {
   DEFAULT_TIMEOUT_MS,
   apply,
   buildGlobCommand,
+  buildGrepCommand,
   inject,
   name,
   normalizeConfig,
   runGlob,
+  runGrep,
 } from '../glob-resilient.js'
 
 function reader(text, lossy = false) {
@@ -33,15 +35,20 @@ function makeHandle({ stdout = '', stderr = '', exitCode = 0, signal = null, pen
 }
 
 const definition = { name: 'glob', host: 'bound', guidance: { order: 'TOOL_GLOB' }, timeoutMs: DEFAULT_TIMEOUT_MS }
+const grepDefinition = { name: 'grep', host: 'bound', guidance: { order: 'TOOL_GREP' }, timeoutMs: DEFAULT_TIMEOUT_MS }
 const caps = { rawOutputMaxBytes: 4096, stderrMaxBytes: 128, graceMs: 30 }
 const filter = Symbol('scope')
 
-function makeCtx({ spawn, resolveExecutable = async () => '/usr/bin/rg', cwd = '/work' } = {}) {
+function makeCtx({ spawn, resolveExecutable = async () => '/usr/bin/rg', cwd = '/work', tool = 'glob' } = {}) {
   const listeners = new Map()
   const warnings = []
+  const activeDefinition = tool === 'grep' ? grepDefinition : definition
   const ctx = {
     constructor: { filter },
-    tools: { get: () => definition, ownLayer: () => ({ tools: ctx.tools }) },
+    tools: {
+      get: name => (name === tool ? activeDefinition : undefined),
+      ownLayer: () => ({ tools: ctx.tools }),
+    },
     logger: { warn: message => warnings.push(message) },
     workingDirectory: { ensure: async () => cwd },
     subprocess: { resolveExecutable, spawn },
@@ -58,6 +65,10 @@ function makeCtx({ spawn, resolveExecutable = async () => '/usr/bin/rg', cwd = '
 
 function exec(args, extra = {}) {
   return { name: 'glob', definition, arguments: args, signal: new AbortController().signal, ...extra }
+}
+
+function grepExec(args, extra = {}) {
+  return { name: 'grep', definition: grepDefinition, arguments: args, signal: new AbortController().signal, ...extra }
 }
 
 function config(overrides = {}) {
@@ -109,6 +120,17 @@ test('buildGlobCommand reproduces built-in glob flags and appends configured exc
   assert.deepEqual(pruned.slice(0, 4), ['--files', '--glob=!**', '--glob={src,lib}/', '--glob=src/lib/*.ts'])
 })
 
+test('buildGrepCommand reproduces built-in grep flags and appends configured exclusions', () => {
+  assert.deepEqual(buildGrepCommand({ pattern: 'foo', path: 'src', include: '*.ts' }, ['!**/temp/**']), [
+    '--json',
+    '--regexp=foo',
+    '--glob=*.ts',
+    '--glob=!**/temp/**',
+    '--', 'src',
+  ])
+  assert.deepEqual(buildGrepCommand({ pattern: '' }), ['--json', '--regexp='])
+})
+
 test('apply registers a prepended tools/execute wrapper and delegates other calls', async () => {
   const ctx = makeCtx({ resolveExecutable: () => assert.fail('unexpected resolution') })
   const dispose = apply(ctx)
@@ -154,12 +176,42 @@ test('applicable glob uses system rg, configured excludes, and returns relative 
 })
 
 test('missing system rg delegates to the built-in tool unchanged', async () => {
-  const ctx = makeCtx({ resolveExecutable: async () => { throw new Error('ENOENT') } })
+  const ctx = makeCtx({ resolveExecutable: async () => {
+    throw Object.assign(new Error('private path'), { code: 'SUBPROCESS_EXECUTABLE_NOT_FOUND' })
+  } })
   apply(ctx)
   const handler = ctx.listener('tools/execute').handler
   const outcome = await handler(exec({ pattern: '*.ts' }), async () => 'built-in')
   assert.equal(outcome, 'built-in')
-  assert.equal(ctx.warnings.filter(message => /ripgrep resolution/.test(message)).length, 1)
+  assert.deepEqual(ctx.warnings, [`${name}: glob ripgrep resolution failed (SUBPROCESS_EXECUTABLE_NOT_FOUND)`])
+})
+
+test('search warnings distinguish tools and stages while hiding paths, arguments and nonstandard codes', async () => {
+  const ctx = makeCtx({ spawn({ argv }) {
+    const error = new Error('private path')
+    if (argv.includes('--json')) {
+      error.cause = { code: 'EACCES' }
+      throw Object.assign(error, { code: 'SUBPROCESS_SPAWN_FAILED' })
+    }
+    throw Object.assign(error, { code: 'ENOENT' })
+  } })
+  ctx.tools.get = name => name === 'grep' ? grepDefinition : definition
+  apply(ctx)
+  const handler = ctx.listener('tools/execute').handler
+  for (const make of [exec, grepExec, exec, grepExec]) {
+    assert.equal((await handler(make({ pattern: 'private input' }))).error.info.code, 'SEARCH_FAILED')
+  }
+  ctx.subprocess.spawn = () => ({ done: Promise.reject(Object.assign(new Error('private'), { code: 'PRIVATE_TOKEN' })) })
+  assert.equal((await handler(grepExec({ pattern: 'private input' }))).error.info.code, 'SEARCH_FAILED')
+  const recoveryError = Object.assign(new Error('private workdir'), { code: 'EPERM' })
+  ctx.workingDirectory.ensure = async () => { throw recoveryError }
+  await assert.rejects(handler(grepExec({ pattern: 'x' }, { agent: {} })), error => error === recoveryError)
+  assert.deepEqual(ctx.warnings, [
+    `${name}: glob ripgrep spawn failed (ENOENT)`,
+    `${name}: grep ripgrep spawn failed (EACCES)`,
+    `${name}: grep ripgrep completion failed (unexpected error)`,
+    `${name}: grep ripgrep working directory failed (EPERM)`,
+  ])
 })
 
 test('permission-denied exit 2 without matches becomes an empty partial result', async () => {
@@ -239,9 +291,11 @@ test('missing path returns FsError FS_NOT_FOUND', async () => {
     info: { name: 'FsError', code: 'FS_NOT_FOUND' },
   })
   assert.deepEqual(outcome.content, [{ type: 'text', text: 'Error: glob path not found: missingdir' }])
-  for (const path of ['root: missing', 'error parsing glob XYZ', ' leading space']) {
-    ctx.subprocess.spawn = () => makeHandle({ exitCode: 2, stderr: `${path}: No such file or directory (os error 2)\n` })
-    assert.equal((await ctx.listener('tools/execute').handler(exec({ pattern: '*', path }))).error.info.code, 'FS_NOT_FOUND')
+  for (const path of ['root: missing', 'error parsing glob XYZ', ' leading space', 'rg: missing']) {
+    for (const label of [path, `${path}: IO error for operation on ${path}`]) {
+      ctx.subprocess.spawn = () => makeHandle({ exitCode: 2, stderr: `${label}: No such file or directory (os error 2)\n` })
+      assert.equal((await ctx.listener('tools/execute').handler(exec({ pattern: '*', path }))).error.info.code, 'FS_NOT_FOUND')
+    }
   }
 })
 
@@ -318,6 +372,211 @@ test('runGlob never assumes default budgets when host limits are unavailable', a
   assert.equal(result, DELEGATE)
 })
 
+test('grep validates arguments like the built-in tool and delegates non-matching calls', async () => {
+  let received
+  const ctx = makeCtx({
+    tool: 'grep',
+    spawn(spec) {
+      received = spec
+      return makeHandle({ exitCode: 1 })
+    },
+  })
+  apply(ctx)
+  const handler = ctx.listener('tools/execute').handler
+  const delegate = async () => assert.fail('delegate')
+  for (const [args, message] of [
+    [{ pattern: '' }, /pattern must be/],
+    [{ pattern: 'foo', path: '  ' }, /path must be/],
+    [{ pattern: 'foo', path: 3 }, /path must be/],
+    [{ pattern: 'foo', include: ' ' }, /include must be/],
+    [{ pattern: 'foo', include: '!*.js' }, /negated/],
+    [{ pattern: 'foo', include: '*.ts,*.js' }, /comma-separated/],
+  ]) {
+    const result = await handler(grepExec(args), delegate)
+    assert.equal(result.error.info.code, 'INVALID_ARGS', JSON.stringify(args))
+    assert.match(result.error.message, message)
+  }
+  assert.equal(received, undefined)
+  assert.deepEqual((await handler(grepExec({ pattern: 'x', include: '' }), delegate)).value, { matches: [] })
+  assert.deepEqual((await handler(grepExec({ pattern: 'x', include: '*.{ts,tsx}' }), delegate)).value, { matches: [] })
+  assert.ok(received.argv.includes('--glob=*.{ts,tsx}'))
+  assert.equal(await handler(grepExec({ pattern: 'x' }, { host: { id: 'remote' } }), async () => 'delegate'), 'delegate')
+})
+
+test('applicable grep uses system rg --json and returns relative matches', async () => {
+  let received
+  const ctx = makeCtx({
+    tool: 'grep',
+    spawn(spec) {
+      received = spec
+      return makeHandle({
+        stdout: [
+          JSON.stringify({ type: 'begin', data: { path: { text: '/work/src/a.ts' } } }),
+          JSON.stringify({ type: 'match', data: { path: { text: '/work/src/a.ts' }, line_number: 3, lines: { text: 'const foo = 1\r\n' } } }),
+          JSON.stringify({ type: 'match', data: { path: { text: 'src/b.ts' }, line_number: 7, lines: { bytes: 'Zm9v' } } }),
+          JSON.stringify({ type: 'summary', data: {} }),
+        ].join('\n') + '\n',
+      })
+    },
+  })
+  apply(ctx, { timeoutMs: 45000, excludes: ['temp/**'] })
+  const result = await ctx.listener('tools/execute').handler(
+    grepExec({ pattern: 'foo', path: 'src', include: '*.ts' }, { agent: {} }),
+    async () => assert.fail('must not delegate'),
+  )
+  assert.deepEqual(result, {
+    isError: false,
+    value: {
+      matches: [
+        { path: 'src/a.ts', lineNumber: 3, line: 'const foo = 1' },
+        { path: 'src/b.ts', lineNumber: 7, line: '(line is not valid UTF-8)' },
+      ],
+    },
+    content: [],
+  })
+  assert.deepEqual(received.argv.slice(0, 3), ['/usr/bin/rg', '--no-config', '--json'])
+  assert.ok(received.argv.includes('--regexp=foo'))
+  assert.ok(received.argv.includes('--glob=*.ts'))
+  assert.ok(received.argv.includes('--glob=!temp/**'))
+  assert.deepEqual(received.argv.slice(-2), ['--', 'src'])
+  assert.equal(received.stdio.stdout.maxBytes, caps.rawOutputMaxBytes)
+  assert.equal(received.stdio.stderr.maxBytes, caps.stderrMaxBytes)
+  assert.equal(received.graceMs, caps.graceMs)
+})
+
+test('grep exit 2 with vanished or unreadable child paths becomes an empty partial result', async () => {
+  for (const stderr of [
+    'rg: .venv/go/cache/golang.org/x/mobile@v0: IO error for operation on .venv/go/cache/golang.org/x/mobile@v0: No such file or directory (os error 2)',
+    'rg: ./private: IO error for operation on ./private: Permission denied (os error 13)',
+  ]) {
+    const ctx = makeCtx({ tool: 'grep', spawn: () => makeHandle({ exitCode: 2, stderr }) })
+    apply(ctx)
+    const outcome = await ctx.listener('tools/execute').handler(
+      grepExec({ pattern: 'foo', path: '.' }),
+      async () => assert.fail('must not delegate'),
+    )
+    assert.equal(outcome.isError, false)
+    assert.deepEqual(outcome.value, { matches: [], incomplete: stderr })
+  }
+})
+
+test('grep missing root returns FS_NOT_FOUND and root or unknown failures stay SEARCH_FAILED', async () => {
+  const ctx = makeCtx({ tool: 'grep' })
+  apply(ctx)
+  const handler = ctx.listener('tools/execute').handler
+  const delegate = async () => assert.fail('must not delegate')
+  ctx.subprocess.spawn = () => makeHandle({
+    exitCode: 2,
+    stderr: 'rg: missingdir: IO error for operation on missingdir: No such file or directory (os error 2)',
+  })
+  const missing = await handler(grepExec({ pattern: 'foo', path: 'missingdir' }), delegate)
+  assert.equal(missing.error.info.code, 'FS_NOT_FOUND')
+  assert.equal(missing.error.message, 'grep path not found: missingdir')
+  for (const path of ['rg: missing', 'pkg: IO error for operation on pkg']) {
+    for (const label of [path, `rg: ${path}`, `${path}: IO error for operation on ${path}`, `rg: ${path}: IO error for operation on ${path}`]) {
+      ctx.subprocess.spawn = () => makeHandle({ exitCode: 2, stderr: `${label}: No such file or directory (os error 2)` })
+      assert.equal((await handler(grepExec({ pattern: 'x', path }), delegate)).error.info.code, 'FS_NOT_FOUND')
+    }
+  }
+  for (const stderr of [
+    'rg: pkg: Permission denied (os error 13)',
+    'rg: pkg/private: IO error for operation on pkg/private: Permission denied (os error 13)\nrg: invalid option',
+    'unknown failure',
+    '',
+  ]) {
+    ctx.subprocess.spawn = () => makeHandle({ exitCode: 2, stderr })
+    const failed = await handler(grepExec({ pattern: 'foo', path: 'pkg' }), delegate)
+    assert.equal(failed.error.info.code, 'SEARCH_FAILED', stderr)
+  }
+})
+
+test('grep lets bundled rg retry unsupported regex syntax only without custom limits', async () => {
+  const native = { isError: false, value: { matches: [{ path: 'a.ts', lineNumber: 1, line: 'foo' }] } }
+  for (const [pattern, reason] of [
+    ['(?<entry>foo)', 'unrecognized flag'],
+    ['foo\\b{end}', 'repetition quantifier expects a valid decimal'],
+  ]) {
+    const stderr = `regex parse error:\n    ${pattern}\n      ^\nerror: ${reason}\n`
+    const ctx = makeCtx({ tool: 'grep', spawn: () => makeHandle({ exitCode: 2, stderr }) })
+    apply(ctx)
+    const call = grepExec({ pattern, include: '*.ts' })
+    assert.equal(await ctx.listener('tools/execute').handler(call, async () => native), native)
+    for (const config of [{ timeoutMs: 30000 }, { excludes: ['temp/**'] }]) {
+      apply(ctx, config)
+      const result = await ctx.listener('tools/execute').handler(call, async () => assert.fail('must not bypass custom limits'))
+      assert.equal(result.error.info.code, 'SEARCH_INVALID_PATTERN')
+    }
+  }
+})
+
+test('grep recognizes rg 13 and 15 newline diagnostics without probing valid exclusions', async () => {
+  let calls = 0
+  const ctx = makeCtx({ tool: 'grep' })
+  apply(ctx, { excludes: ['temp/**'] })
+  const handler = ctx.listener('tools/execute').handler
+  for (const [literal, pattern] of [[`the literal '"\\n"'`, 'a\nb'], ['rg: the literal "\\n"', 'a\\nb']]) {
+    ctx.subprocess.spawn = () => {
+      calls++
+      return makeHandle({ exitCode: 2, stderr: `${literal} is not allowed in a regex\n\nConsider enabling multiline mode.` })
+    }
+    assert.equal((await handler(grepExec({ pattern }))).error.info.code, 'SEARCH_INVALID_PATTERN')
+  }
+  assert.equal(calls, 2)
+  assert.deepEqual(ctx.warnings, [])
+})
+
+test('grep keeps exit 2 matches, rejects bad patterns and malformed JSON, and accepts no matches', async () => {
+  const ctx = makeCtx({ tool: 'grep' })
+  apply(ctx)
+  const handler = ctx.listener('tools/execute').handler
+  const delegate = async () => assert.fail('must not delegate')
+  const match = JSON.stringify({ type: 'match', data: { path: { text: 'a.ts' }, line_number: 1, lines: { text: 'foo\n' } } })
+  ctx.subprocess.spawn = () => makeHandle({ stdout: `${match}\n`, exitCode: 2, stderr: 'rg: missing: No such file or directory' })
+  assert.deepEqual((await handler(grepExec({ pattern: 'foo' }), delegate)).value, {
+    matches: [{ path: 'a.ts', lineNumber: 1, line: 'foo' }],
+    incomplete: 'rg: missing: No such file or directory',
+  })
+  ctx.subprocess.spawn = () => makeHandle({ stdout: '', exitCode: 1 })
+  assert.deepEqual((await handler(grepExec({ pattern: 'foo' }), delegate)).value, { matches: [] })
+  ctx.subprocess.spawn = () => makeHandle({ exitCode: 2, stderr: 'regex parse error on pattern' })
+  assert.equal((await handler(grepExec({ pattern: '[' }), delegate)).error.info.code, 'SEARCH_INVALID_PATTERN')
+  ctx.subprocess.spawn = () => makeHandle({ stdout: '{\n', exitCode: 0 })
+  const malformed = await handler(grepExec({ pattern: 'foo' }), delegate)
+  assert.equal(malformed.error.info.code, 'SEARCH_FAILED')
+  assert.match(malformed.error.message, /malformed ripgrep --json output/)
+})
+
+test('grep discards a rejected configured exclusion and retries once with diagnostics hidden', async () => {
+  const calls = []
+  const ctx = makeCtx({
+    tool: 'grep',
+    spawn({ argv, stdio }) {
+      assert.equal(stdio.stdin, 'ignore')
+      if (argv.at(-1) === '-') return makeHandle({ exitCode: argv.includes('--glob=![') ? 2 : 1, stderr: "error parsing glob '![': invalid" })
+      calls.push(argv)
+      if (argv.includes('--glob=![')) return makeHandle({ exitCode: 2, stderr: "error parsing glob '![': invalid" })
+      return makeHandle({ exitCode: 1 })
+    },
+  })
+  apply(ctx, { excludes: ['['] })
+  const outcome = await ctx.listener('tools/execute').handler(
+    grepExec({ pattern: 'foo' }),
+    async () => assert.fail('must not delegate'),
+  )
+  assert.equal(outcome.isError, false)
+  assert.deepEqual(outcome.value, { matches: [] })
+  assert.equal(calls.length, 2)
+  assert.ok(calls[0].includes('--glob=!['))
+  assert.ok(!calls[1].includes('--glob=!['))
+  assert.equal(ctx.warnings.length, 1)
+})
+
+test('runGrep never assumes default budgets when host limits are unavailable', async () => {
+  const ctx = makeCtx({ tool: 'grep' })
+  const result = await runGrep(ctx, grepExec({ pattern: 'foo' }), config(), () => assert.fail('unexpected resolution'))
+  assert.equal(result, DELEGATE)
+})
+
 test('the same timeout covers rg lookup and directory recovery; caller cancellation wins even with slow teardown', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const stage of ['lookup', 'directory', 'cancel', 'drain']) {
@@ -353,11 +612,13 @@ test('installed Cordis and DSH isolate preset budgets and reject undeclared glob
   const ctx = new Context()
   const requests = []
   let stdout = 'a.ts\n'
+  let exitCode = 0
+  let stderr = ''
   ctx.provide('systemPrompt', { tools() {}, section() { return () => {} }, getSectionOrder: () => 1 })
   ctx.provide('workingDirectory', { ensure: async () => '/work' })
   ctx.provide('subprocess', { resolveExecutable: async () => '/mock/rg', spawn(spec) {
     requests.push(spec)
-    return makeHandle({ stdout })
+    return makeHandle({ stdout, exitCode, stderr })
   } })
   try {
     await ctx.plugin(Tools)
@@ -399,5 +660,29 @@ test('installed Cordis and DSH isolate preset budgets and reject undeclared glob
     assert.deepEqual((await run()).value.paths, ['abc'])
     assert.deepEqual(requests.map(({ argv, stdio, graceMs }) => [argv[0], stdio.stdout.maxBytes, stdio.stderr.maxBytes, graceMs]),
       [['/mock/rg', 4, 100, 20], ['/mock/rg', 5, 101, 21], ['/mock/rg', 4, 100, 20]])
+    const grepAgent = { id: 'grep-synthetic' }
+    const grepPreset = {}
+    const grepPresetScope = createScope(ctx, grepPreset).ctx
+    createScope(ctx, grepAgent, { parent: grepPreset }).ctx
+    await grepPresetScope.plugin(search, { sampleOverCapGlobResults: false, rawOutputMaxBytes: 4096, stderrMaxBytes: 128, graceMs: 20 })
+    const runGrep = async args => {
+      const calls = [{ type: 'tool-call', id: 'grep-test', name: 'grep', arguments: args }]
+      const batch = await ctx.tools.execute({ calls, signal: new AbortController().signal, agent: grepAgent })
+      return batch.results[0].result
+    }
+    stdout = JSON.stringify({ type: 'match', data: { path: { text: '/work/a.ts' }, line_number: 2, lines: { text: 'needle\n' } } }) + '\n'
+    exitCode = 0
+    stderr = ''
+    assert.deepEqual((await runGrep('{"pattern":"needle"}')).value, {
+      matches: [{ path: 'a.ts', lineNumber: 2, line: 'needle' }],
+    })
+    assert.deepEqual(requests.at(-1).argv.slice(0, 3), ['/mock/rg', '--no-config', '--json'])
+    stdout = ''
+    exitCode = 2
+    stderr = 'rg: .venv/tmp: IO error for operation on .venv/tmp: No such file or directory (os error 2)'
+    assert.deepEqual((await runGrep('{"pattern":"needle","path":"."}')).value, {
+      matches: [],
+      incomplete: stderr,
+    })
   } finally { await ctx.fiber.dispose() }
 })

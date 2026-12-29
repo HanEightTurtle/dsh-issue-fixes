@@ -1,43 +1,50 @@
 # dsh-issue-fixes
 
-DeepSeek Harness（DSH）0.3 的问题修复合集，无第三方运行时依赖。四个插件行可在 **Plugins** 中独立启停，不改写 DSH 配置或上游包。
+Fixes for DeepSeek Harness (DSH) 0.3 with no third-party runtime dependencies. The switch at the top of **Plugins → DSH issue fixes** controls the whole bundle. Under **Components**, each switch controls only its own feature. The settings page and bundle description support English and Chinese.
 
-| 插件行 | 作用 |
+| Row ID | Purpose |
 | --- | --- |
-| `dsh-issue-fixes/escalation-args` | 修复工具调用中的空白或孤立升级理由，保留其它工具自有的 `justification` 参数。 |
-| `dsh-issue-fixes/stream-retry` | 修正流截断与服务器过载的错误分类，让内置重试器在超限 `Retry-After` 下仍能按策略退避。 |
-| `dsh-issue-fixes/glob-resilient` | 让 `glob` 把不可读子目录作为部分结果、缺失路径返回 `FS_NOT_FOUND`，并提供可配置超时与排除规则。 |
-| `dsh-issue-fixes` | 最近查看的会话只缓存最后一页而不保留实时历史流；从 GitHub 目录自动补齐 `gpt-*` 与 `deepseek-*` 模型的推理等级，并提供手动刷新按钮。 |
+| `issue-fixes-escalation-args` | Repairs sandbox arguments on built-in tools declaring the DSH protocol. |
+| `issue-fixes-stream-retry` | Reclassifies known stream interruptions and server overloads for bounded retries. |
+| `issue-fixes-glob-resilient` | Adds timeouts, exclusions and partial results to local `glob` and `grep`. |
+| `issue-fixes-recent-view-cache` | Caches the last page of recent Sessions without keeping a live history stream. |
+| `issue-fixes-reasoning-levels` | **Reasoning levels** adds levels for compatible GPT and DeepSeek models. Turning it off stops catalog refreshes without disabling other components. |
+| `issue-fixes-settings` | Provides **Fix settings** and its remote service. Turning it off does not disable the cache or reasoning. |
 
-## 安装
+## Installation
 
-使用 Node.js 22 或更高版本和 DSH `>=0.3.0-rc.3 <0.4.0-0`。通过 Git 获取仓库，在 DSH Web → **Plugins → Add plugin** 选择本地目录，按页面提示完成加载。不发布 npm 包或发布标签。
+Requires Node.js 22 or later and DSH `>=0.3.0-rc.3 <0.4.0-0`. Clone the repository and select the local directory in DSH Web → **Plugins → Add plugin**, then complete the prompts. The package is not published to npm and creates no release tags.
 
-## 工具调用、搜索与重试
+Enable `issue-fixes-settings` for the two **Fix settings** tabs: **Reasoning levels** and **glob-resilient**. Save each tab separately. **DSH normally writes to the active profile. If a home patch already overrides that row’s configuration, saving edits the shared home patch and may affect other profiles.** No upstream package is rewritten.
 
-`escalation-args` 只在工具调用块结束时补齐请求升级所需的非空英文理由，或删除误传的孤立理由。已有合法配对和非法 JSON 原样通过。若工具明确声明 `justification` 但未声明 `sandbox_permissions`，则不改写。插件不改变工具权限和审批规则。
+**Upgrading:** Overrides for `id: issue-fixes-reasoning-levels` with `name: dsh-issue-fixes` still apply, including `disabled` and custom sources. The cache and settings page have independent switches under `dsh-issue-fixes/recent-view-cache` and `dsh-issue-fixes/settings`, enabled by default. If you disabled the old combined row to avoid caching, also turn off `issue-fixes-recent-view-cache`. See [configuration](docs/project.md#configuration) if you manually specified a module name in an override.
 
-`stream-retry` 将已知流截断从 `PI_AI_ERROR` 改为 `TRANSPORT`，将过载改为 `SERVER`。Agent 使用准备本次请求时捕获的 `normal` 策略；若失败可重试且服务端要求的等待时间超过上限，内置重试器改用本地有界退避。重试仍消耗预算，也可能产生额外计费。**要按服务端要求等待更长时间，请提高 `retryPolicy.backoff.maxDelayMs`。** `always` 取消次数上限，不取消等待时长上限。具体匹配文案和直接流调用的差异见[运行边界](docs/limitations.md#stream-retry)。
+## Tool calls, search, and retries
 
-`glob-resilient` 用系统 `rg` 执行已获准的本地内置 `glob`，沿用当前预设的输出限制和终止宽限期。不可读子目录会标记为部分结果；目标不存在返回 `FS_NOT_FOUND`，根目录不可读或搜索失败不会当成空结果。可设置 [超时与排除规则](docs/project.md#配置)。没有系统 `rg`、无法确认工具或预算、远程执行时交回 DSH，见[运行边界](docs/limitations.md#glob-resilient)。
+`escalation-args` adds an escalation justification or removes an orphaned one only when a tool-call block ends. It leaves calls with missing matching tool declarations, unknown tools, invalid permission values, and invalid JSON unchanged. The plugin does not change tool permissions or approval rules. See [tool argument boundaries](docs/limitations.md#escalation-args).
 
-## 最近会话缓存
+`stream-retry` reclassifies known stream truncations from `PI_AI_ERROR` to `TRANSPORT` and overloads to `SERVER` without rewriting the classification from HTTP 4xx bodies. Agents use the `normal` policy captured when preparing the request; when a failure is retryable and the server requests a wait beyond the policy cap, the built-in retry executor uses local bounded backoff instead. Retries still consume budget and can incur extra billing. **To wait as long as the server asks, raise `retryPolicy.backoff.maxDelayMs`.** `always` removes the attempt cap, not the wait cap. See [runtime boundaries](docs/limitations.md#stream-retry) for the exact matching phrases and direct-stream differences.
 
-切走时，最近视图不再单独维持实时历史流。切回时先显示内存中的尾页预览，保留 DSH 的“载入历史…”提示，等最新历史到达后再进入就绪状态。正在翻页时跳过缓存；最近视图被淘汰后，即使附件草稿仍在也会释放预览。草稿、未读和待答状态仍由 DSH 管理。详见[运行边界](docs/limitations.md#recent-view-cache)。
+`glob-resilient` runs approved local built-in `glob` and `grep` through the system `rg`, keeping preset limits. Both can return partial results for unreadable subtrees; `grep` also handles child paths that disappear. A missing root returns `FS_NOT_FOUND`. Configure timeout and exclusions under **Fix settings → glob-resilient**. If an older `rg` rejects a regex, `grep` can retry with DSH’s bundled engine **only without custom timeout or exclusions**. See [fallback conditions](docs/limitations.md#glob-resilient).
 
-## 推理等级与订阅
+## Recent-session cache
 
-- `gpt-*` 来自 OpenAI Codex 的 [models.json](https://raw.githubusercontent.com/openai/codex/refs/heads/main/codex-rs/models-manager/models.json)。`deepseek-*` 来自 models.dev 的 [DeepSeek 模型目录](https://github.com/anomalyco/models.dev/tree/dev/providers/deepseek/models)，支持 `base_model` 别名。
-- **Settings → Models** 中的手写等级和内置目录原生等级优先。想使用自动档位时，请移除手写等级声明。未知模型保持原状；可识别的 `modelOverrides` 显式关闭设置不会被覆盖。自定义路由的限制见[推理等级边界](docs/limitations.md#reasoning-levels)。
-- 目录允许时，`Ultra` 使用受支持的原生档位并附加规划、验证、委派指导；`Persistent` 使用 Responses 类 API 的空闲非 `off` 档位发送 `disabled` 并附加持续工作指导。它们不新增工具、任务期限或执行权限。
-- 启用根插件行后，打开 **Plugins → dsh-issue-fixes → 模型推理目录订阅 → 手动刷新订阅**。刷新期间按钮禁用；结果分别列出成功的模型数（不重复计算别名）或失败原因。有源成功时同时显示合并目录是否变化。
-- 启动时并行拉取两个源，默认每 3 天刷新。失败的源保留上一份内存目录，不影响另一个源。已准备的请求继续使用原来的等级映射。
+When leaving a recent view, the view no longer keeps a live history stream. Returning shows the in-memory last-page preview first, keeps the DSH “Loading history…” indicator, and becomes ready when fresh history arrives. Paging skips the cache; when a recent view is evicted, its preview is released even if an attachment draft remains. Drafts, unread state, and pending answers remain owned by DSH. Enable or disable the feature with the `recent-view-cache` row switch under **Components**. See [runtime boundaries](docs/limitations.md#recent-view-cache).
 
-## 验证与维护
+## Reasoning levels and subscription
+
+- `gpt-*` entries come from OpenAI Codex [models.json](https://raw.githubusercontent.com/openai/codex/refs/heads/main/codex-rs/models-manager/models.json). `deepseek-*` entries come from the models.dev [DeepSeek model catalog](https://github.com/anomalyco/models.dev/tree/dev/providers/deepseek/models), including `base_model` aliases.
+- By default the catalog is matched by model name (exact ID or last segment after `/`). A match fills in levels on compatible protocol routes; unusual local model names that do not match stay `off`. Claude and models with unsupported protocols or explicitly disabled reasoning are not rewritten. **Fix settings → Reasoning levels → Models and catalog matching** lists providers with models and lets you choose **Use catalog levels**, **Turn catalog levels off**, or **Follow default** per model, plus **Restore all defaults**. Advanced overrides are stored in `reasoningModels` on the `reasoning-levels` row; see [configuration](docs/project.md#configuration). Toggle the feature itself under **Components → Reasoning levels**. Manual levels take priority, and recognizable opt-out declarations are preserved by default.
+- When the catalog allows it, `Ultra` uses a supported native level and adds planning, verification, and delegation guidance; `Persistent` uses a free non-`off` slot on Responses-style APIs to send `disabled` and adds long-running work guidance. Neither adds tools, task deadlines, or execution permissions.
+- With reasoning and settings enabled, use **Plugins → dsh-issue-fixes → Fix settings → Reasoning levels → Refresh subscription**. Results show a model count or failure per source. If either source succeeds, the list updates without replacing unsaved edits. A failed provider is flagged, not hidden as empty.
+- Both sources are fetched in parallel at startup and every 3 days by default. **If you use only local models or the session cache, turn off “Refresh catalogs automatically” on the Reasoning levels tab**; startup and scheduled fetches then stop contacting the sources. Manual refresh still contacts the configured sources. A failed refresh keeps that source's in-memory catalog and does not change prepared requests.
+- Saving overrides keeps a manually refreshed catalog on the same host with unchanged sources. After restarting DSH or changing a source, refresh again if automatic refresh is off.
+
+## Verification and maintenance
 
 ```sh
-npm run check  # 校验清单、挂载行、资源与脚本语法
-npm test       # 离线测试；不启动 DSH，不请求真实服务
+npm run check  # validate manifest, mounted rows, resources, and script syntax
+npm test       # offline tests; starts no DSH and contacts no real services
 ```
 
-[文档索引](docs/README.md) · [配置与验证](docs/project.md) · [运行边界](docs/limitations.md) · [MIT 许可证](LICENSE)
+[Documentation index](docs/README.md) · [Configuration and verification](docs/project.md) · [Runtime boundaries](docs/limitations.md) · [MIT license](LICENSE)

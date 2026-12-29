@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Reasoning levels",
+    "description": "Adds reasoning levels for compatible GPT and DeepSeek models. Turning this off stops catalog refreshes without affecting other components."
+  }
+}

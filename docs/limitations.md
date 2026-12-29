@@ -1,55 +1,73 @@
-# 运行边界与宿主契约
+# Runtime boundaries and host contracts
 
-[文档索引](README.md) · [配置与验证](project.md)
+[Documentation index](README.md) · [Configuration and verification](project.md)
 
 ## escalation-args
 
-`lib/escalation-args.js` 只处理 `llm/stream` 的 `block-end` → `tool-call`，不会从 delta 拼接参数。已有合法配对、非对象和非法 JSON 原样通过。工具声明位于 `options.tools[].parameters.properties`；明确只声明 `justification` 的工具保持原样。缺少匹配的 schema 时仍按 DSH 的升级协议处理，不能推断第三方工具的字段含义。
+`lib/escalation-args.js` handles only `llm/stream` `block-end` → `tool-call` and never assembles arguments from deltas. It inspects only the current `options.tools` declaration for `bash`, `pwsh`, `run_code`, `edit`, `write`, and `apply_patch`: both `sandbox_permissions` and `justification` must be optional strings, and the permission enum must be non-empty and contain only `workspace-write` and `danger-full-access`. Missing declarations, third-party tools, non-enum permission values, already valid pairs, non-objects, and invalid JSON pass through unchanged. Each candidate call is checked against its declaration once; after the plugin edits business arguments, their original semantics can no longer be recovered.
 
-缺失、空白或非字符串理由由工具参数生成：命令和程序取 `description`，文件操作取路径，补丁取第一个可识别路径，其余用工具名兜底。细节压成单行并限制到 160 个字符。仅修复调用格式，不决定是否升级。
+A missing, blank, or non-string justification is generated from tool arguments: `description` for commands and programs, the path for file operations, the first recognizable path for patches, and the tool name as a fallback. Details are collapsed to one line and capped at 160 characters. Only call formatting is repaired; the plugin does not decide whether to escalate.
 
 ## stream-retry
 
-`lib/stream-retry.js` 只重分类 `finish` 中 `reason.kind === 'error'` 且 `failure.code === 'PI_AI_ERROR'` 的失败：
+`lib/stream-retry.js` reclassifies only `finish` failures with `reason.kind === 'error'` and `failure.code === 'PI_AI_ERROR'`. It checks `failure.status` first; when absent, it recognizes only status prefixes such as `404 …`, `HTTP/1.1 422 …`, and `provider API error (404) …` at the start of the message. 4xx failures skip text-based reclassification, and quoted error bodies never supply a status. Already classified codes such as `RATE_LIMIT` keep their original policy. This check makes no request; distinguishing permanent errors only after retrying would waste budget.
 
-| 匹配（忽略大小写） | 结果 |
+| Match (case-insensitive) | Result |
 | --- | --- |
-| `stream closed before response.completed`、`stream disconnected before completion`、`stream closed before a terminal event` | `TRANSPORT`，允许前后文和词间空白 |
-| `unexpected EOF` | `TRANSPORT`，须为去掉首尾空白后的完整消息，不匹配 API 错误体内的 EOF |
-| 独立词 `overloaded`（包括 `server_is_overloaded`） | `SERVER` |
+| `stream closed before response.completed`, `stream disconnected before completion`, `stream closed before a terminal event` | `TRANSPORT`; surrounding text and whitespace between words allowed |
+| `unexpected EOF` | `TRANSPORT`; must be the whole message after trimming, not EOF inside an API error body |
+| standalone word `overloaded` (including `server_is_overloaded`) | `SERVER` |
 
-Agent 的 `llm/stream` 保留原始 `providerRetryAfterMs`。在 `agent/request-error` 的前置监听器中，使用该请求的 `retryPolicy`，不重新读取可能已变化的路由配置。仅当策略为 `normal`、仍允许重试、失败码在 `retryableCodes` 中且有限正延迟严格超过 `maxDelayMs` 时，向下游提供不含延迟的失败副本。下游结束后恢复原字段；不改原始失败对象。`assistant/attempt` 保留原延迟，采用本地退避的 `llm/retry` 收到副本。
+Agent `llm/stream` keeps the original `providerRetryAfterMs`. The prepended `agent/request-error` listener uses that request's `retryPolicy` and does not re-read route configuration that may have changed. Only when the policy is `normal`, retries remain allowed, the failure code is in `retryableCodes`, and a finite positive delay strictly exceeds `maxDelayMs`, it passes downstream a failure copy without the delay. After downstream completes, the original field is restored; the original failure object is never mutated. `assistant/attempt` retains the original delay, and `llm/retry` receives the copy when it uses local backoff.
 
-`ABORTED`、限内延迟和无法确定策略的失败保留延迟。是否还有预算、延迟抖动及取消由 `dsh-llm-retry` 决定。`always` 在服务端延迟超限时也使用本地有界退避；要真正等待该延迟只能提高 `retryPolicy.backoff.maxDelayMs`。
+`ABORTED`, within-limit delays, and failures with an indeterminate policy keep their delay. Retry budget, delay jitter, and cancellation remain decisions of `dsh-llm-retry`. `always` also uses local bounded backoff when a server delay exceeds the cap; to actually wait that long, raise `retryPolicy.backoff.maxDelayMs`.
 
-直接调用 `ctx.llm.stream()` 不会启动 Agent 重试。普通直接请求按 `providerRetryPolicy(provider)` 处理延迟。DSH 0.3 不通过 `ctx` 暴露 Agent 请求标记，因此同时带有 `toolHistory`、`sessionId` 和 `signal` 的冻结请求按 Agent 请求处理；形状相同的手工请求将保留原延迟。
+Direct `ctx.llm.stream()` calls do not start Agent retries. Ordinary direct requests apply delays per `providerRetryPolicy(provider)`. DSH 0.3 does not expose an Agent request marker on `ctx`, so frozen requests carrying `toolHistory`, `sessionId`, and `signal` together are treated as Agent requests; hand-built requests with the same shape keep their original delay.
 
-两个流插件都只复制需要改动的块，原样传播下游异常和提前关闭。修复过程遇到意外错误时保留原输入，每次加载按阶段告警一次，不输出调用内容。
+Both stream plugins copy only blocks that need changes and propagate downstream errors and early closes unchanged. Unexpected repair errors keep the original input, warn once per stage per load, and never log call content.
 
 ## glob-resilient
 
-`lib/glob-resilient.js` 在 `tools/execute` 核对本次定义、当前作用域的注册和 `tool-fs-search` 活动实例。直接调用检查当前工具，PTC 程序子调用检查已注册的绑定。只有唯一匹配时才将 `effectiveConfig` 的 `rawOutputMaxBytes`、`stderrMaxBytes`、`graceMs` 交给 `runGlob`。没有预算时该函数返回 `DELEGATE`，不另猜上限。缺少定义、同名覆盖、宿主接口不兼容、远程调用或系统 `rg` 不可用均交回 DSH。插件的 `timeoutMs`、`excludes` 不作用于回退路径。
+`lib/glob-resilient.js` intercepts both local `glob` and `grep` in `tools/execute`, checking the current definition, the registration in the current scope, and active `tool-fs-search` instances. Direct calls check the current tool; PTC program subcalls check registered bindings. Only a unique match passes `rawOutputMaxBytes`, `stderrMaxBytes`, and `graceMs` from `effectiveConfig` to `runGlob` or `runGrep`. Without a budget it returns `DELEGATE` rather than guessing limits. Missing definitions, same-name overrides, incompatible host interfaces, remote calls, or unavailable system `rg` all delegate back to DSH. Plugin `timeoutMs` and `excludes` do not apply on the fallback path.
 
-从查找 `rg`、确认工作目录到搜索和排除项检查共用一次可取消的超时预算。先超时返回 `TOOL_TIMEOUT`，先取消返回 `SEARCH_ABORTED`；等待进程清理不改变原因。退出码 2 有路径时保留路径与 `incomplete`（诊断可以为空）；无路径时，仅当全部诊断明确指向搜索根以下的权限错误，才返回空的部分结果。目标缺失返回 `FS_NOT_FOUND`，非法搜索模式返回 `SEARCH_INVALID_PATTERN`，无法识别的失败返回 `SEARCH_FAILED`，不猜测被截断或本地化的诊断。
+`grep` keeps the built-in `pattern`/`path`/`include` validation and `rg --json` result parsing; `include` remains a single positive glob, with configured `excludes` appended after it as negated globs. It recognizes ripgrep 13 and 15 diagnostics that reject newline regexes. Path diagnostics check the original root path before interpreting the `rg: ` prefix, avoiding misreading same-named paths. Search anomalies warn once per tool and stage, logging only recognizable system or host subprocess error codes; other errors fall back to a generic type, with no arguments or error bodies.
 
-接管的调用保留内置输出校验、渲染、封顶与 spill 后处理，不经过内层 `tools/execute` 包装器（如会话检查点刷新）。每次本地调用都先核对注册和预算，否则执行后无法追回越权读取或超额开销。只有出现模式错误或诊断被截断时，才用空标准输入单独检查排除项，移除被拒绝的项后最多重试一次。正常搜索不增加探测进程；调用者的错误文本不能修改有效规则。
+When system `rg` exits 2 with no output and a complete regex parse diagnostic, an unconfigured `grep` delegates once to the built-in tool. Its bundled engine can accept newer syntax such as `(?<entry>foo)` that ripgrep 13 rejects. This costs no extra process on success; the retry can wait for a parse failure. With an explicit timeout or exclusions, the system engine’s syntax limit remains: the built-in tool cannot enforce those settings. Truncated diagnostics and searches that already returned matches do not trigger this retry.
+
+Looking up `rg`, confirming the working directory, searching, and checking exclusions share one cancellable timeout budget. Timing out first returns `TOOL_TIMEOUT`; cancelling first returns `SEARCH_ABORTED`; waiting for process teardown does not change the reason. Exit code 2 with results keeps them plus `incomplete` (diagnostics may be empty); without results, `glob` returns an empty partial result only when every diagnostic points to a permission error below the search root, while `grep` does so for permission errors or missing paths below the search root (for example a directory removed during scanning). A missing target root returns `FS_NOT_FOUND`, an invalid search pattern returns `SEARCH_INVALID_PATTERN`, and unrecognized failures or malformed `--json` output return `SEARCH_FAILED`; truncated or localized diagnostics are never guessed.
+
+Intercepted calls keep the built-in output validation, rendering, capping, and spill post-processing, and bypass inner `tools/execute` wrappers (such as session checkpoint flush). Every local call checks registration and budgets first; otherwise unauthorized reads or excess cost cannot be recovered after execution. Only when a glob error occurs or diagnostics are truncated are exclusions probed separately with empty stdin, removing rejected items and retrying at most once. Normal searches add no probe process, and caller error text cannot alter valid rules.
 
 ## recent-view-cache
 
-根行通过可选的 `sessions` 注入包装 `retain`，只把兼容的 `recentViews` 引用改成 `connection: false`。DSH 0.3.0-rc.3 在断开和打开前同步发布 `retainInfo`：最后一个连接释放时先用 `bufferOlder()` 裁剪空闲窗口，单独保存尾页；再次连接时只在同一绑定的冷启动空窗口恢复预览。原生 `open()`、`ready`、加载提示和最新历史替换不变，不改 `Session` 原型。其他消费者仍可自行持有连接。
+`issue-fixes-recent-view-cache` owns `ui/recent-view-cache/client.js`. Its activation wraps `sessions.retain` only for compatible `recentViews` references, setting `connection: false`; disposal restores native `retain`. DSH’s [Web entry lifecycle](#web-entries) controls this directly, so there is no plugin-list query, guessed enablement on error, or dependency on the settings page.
 
-每个最近视图占用一个计数订阅和至多一页预览；不能等异步断开结束再保存，否则窗口已清空且旧请求可能落后于新连接。分页或跳转中不保存；重新打开尚未完成时只复用插件刚恢复的预览。最近引用归零、绑定更换或卸载时释放监听和缓存，附件草稿不受影响。缺少必要接口时按阶段告警一次，保持原生保留行为；没有会话服务不影响手动刷新入口。
+DSH 0.3.0-rc.3 publishes `retainInfo` synchronously before disconnect and open: when the last connection releases, the wrapper trims the idle window with `bufferOlder()` and stores the last page separately; reconnecting restores the preview only in the cold empty window of the same binding. Native `open()`, `ready`, loading indicators, and fresh-history replacement are unchanged, and the `Session` prototype is untouched. Other consumers may still hold their own connections.
+
+Each recent view uses one count subscription and at most one cached page; it cannot wait for async disconnect to finish because the window is already cleared and an old request may lag behind a new connection. Nothing is saved during paging or navigation, and an incomplete reopen only reuses the preview the plugin just restored. Listeners and cache are released when recent references drop to zero, the binding changes, or the plugin unloads; attachment drafts are unaffected. Missing required interfaces warn once per stage and keep native retention; a missing sessions service does not affect page settings or the manual refresh entry.
 
 ## reasoning-levels
 
-**目录。** `lib/reasoning-levels.js` 只接受 Codex 的 `gpt-*` 和 DeepSeek 的 `deepseek-*.toml`。DeepSeek 只读取 `[capabilities]` 下单行内联 `reasoning` 表；`base_model` 末段须以 `deepseek-` 开头，不能覆盖主模型。先匹配完整 ID，再匹配 `/` 后的末段。目录只提供能力声明，不采用其中的指令或期限模板。Codex 目录不代表普通 OpenAI API 的所有能力。
+**Component identity.** DSH 0.3.0-rc.3 reads component metadata from the inserted rows and applies overrides before loading them. One `cordis:group` declares `dsh-issue-fixes/reasoning-levels` for the component label, then replaces its child list with the same row ID and the original package name. Both exports point to the same code. The group adds no switch or second reasoning instance. Keeping this extra container prevents [existing overrides](project.md#configuration) from being skipped before the first automatic fetch. Recheck both views when upgrading DSH.
 
-**优先级。** `modelOverrides[模型 ID].reasoningEfforts === false` 时完全跳过。保留已有原生等级，只追加可用的额外等级。DSH 0.3.0-rc.3 在解析自定义 `models` 列表时会丢弃原始声明，因而其中的 `false` 和未配置在最终描述里可能无法区分；此时要完全停用自动补齐，需关闭根插件行。
+**Catalog.** `lib/reasoning-levels.js` accepts only Codex `gpt-*` entries and DeepSeek `deepseek-*.toml` files. DeepSeek reads only the single-line inline `reasoning` table under `[capabilities]`; the last segment of `base_model` must start with `deepseek-` and cannot override a primary model. It matches the exact ID first, then the last segment after `/`. The catalog supplies only capability declarations; instructions or deadline templates in it are ignored. The Codex catalog does not represent every capability of the ordinary OpenAI API.
 
-**传输。** 自动等级优先使用可用的路由 `reasoning`，其次使用目录默认值。Codex 的 `none`/`off` 和 DeepSeek 的关闭开关映射为 `off` → `none`；DeepSeek 未指定默认且支持 `high` 时默认 `high`。Ultra 优先选支持的 `multi_agent_reasoning_effort`，否则取最高非关闭档位。Persistent 要求目录声明、API 名含 `responses` 或未声明，且有值为 `null`、不是 `off` 或路由默认值的槽位。没有合适槽位就隐藏 Persistent。选择额外等级时，`systemPrompt.context` 按当前步骤的 `modelSelection` 提供固定指导，缺失时才回退到 Agent 当前选择。
+**Routing and priority.** A catalog match does not mean the route supports it. By default, the catalog is matched by model name (exact ID or last segment after `/`) on all providers without requiring an official route; names that do not match (such as most unusually named local models) stay `off`. You can override per model in the [Reasoning levels tab](project.md#configuration) under “Models and catalog matching” (underlying field `reasoningModels`, provider → model ID → `"on"`/`"off"`, with legacy model-ID lists accepted); `"off"` skips first, and `"on"` overrides readable `modelOverrides`/`models` opt-out declarations. Only `openai-completions`, `openai-responses`, `openai-codex-responses`, and `azure-openai-responses` are handled; unknown protocols or `compat.supportsReasoningEffort: false` are skipped. Judgments use the current descriptor each time; default parameters are never corrected after a request has been sent.
 
-**请求隔离。** 就地包装 `ctx.llm.adapters` 中的 `resolveModel`、`prepareCall`、`stream`，与保留 `this` 的包装器（如 `dsh-plugin-plain-session-id`）按调用顺序组合。pi-ai 准备时捕获 `current()`，派发时再通过 `modelOf()` 读取请求专用描述；不写共享模型或原始 `options`。刷新、替换和卸载不改变已准备请求的映射。卸载只恢复仍由本插件持有的方法。读取不到匹配模型描述时每个路由告警一次，保留原调用；实际适配器失败直接传播，不再次派发。
+DSH 0.3.0-rc.3 discards the raw declaration when parsing custom `models`, so `reasoningEfforts: false` and an omitted declaration may be indistinguishable; in that case matching by name still fills in levels by default. To disable it, choose `"off"` explicitly on the page or in `reasoningModels`. Existing native levels are kept; only available extra levels are appended.
 
-**刷新和页面。** 两个源并行、手动与定时刷新共用在途请求，结束后重新计时。每个 HTTP 请求限时 30 秒，GitHub 匿名访问有速率限制。请求失败或解析不到任何符合条件的模型时保留该源内存目录，连续失败只告警一次。重启后需重新获取。合并目录的变化不一定影响当前路由；刷新及卸载只对可枚举且有效等级发生变化的路由发布 `llm/models-updated`。
+**Transport.** Automatic levels prefer the route's available `reasoning`, then the catalog default. Codex `none`/`off` and the DeepSeek toggle map to `off` → `none`; when DeepSeek has no default and supports `high`, the default is `high`. Ultra prefers the supported `multi_agent_reasoning_effort`, otherwise the highest non-off level. Persistent requires a catalog declaration, one of the three Responses APIs above, and a slot whose value is `null`, is not `off`, and is not the route default. Persistent is hidden when no suitable slot exists. `systemPrompt.context` injects guidance only when the current route and model really get the selected extra level from the plugin; it prefers the step's `modelSelection` and falls back to the Agent's current selection when missing. Same-named levels on other adapters do not trigger guidance.
 
-DSH 0.3 只扫描裸包名行的浏览器入口。根导出配合 `dsh.client` 和 `./client` 加载 `ui/client.js`，通过 `ctx.remote.$mount` 与宿主 `typertRemote`、`remote-methods` 原型描述符发现 `issueFixesReasoningLevels/refresh`。该操作仅供 owner Peer 使用。浏览器入口或远程发现不可用不影响自动刷新。升级 DSH 后需复核这些内部接口及适配器契约。
+**Request isolation.** It wraps `resolveModel`, `prepareCall`, and `stream` in place on `ctx.llm.adapters`, composing in call order with wrappers that preserve `this` (such as `dsh-plugin-plain-session-id`). pi-ai captures `current()` at preparation and reads the request-specific descriptor again at dispatch through `modelOf()`; shared models and original `options` are never written. Refresh, replacement, and unload do not change prepared request mappings. Unload restores methods only when the plugin still owns them. When no matching model descriptor can be read, it warns once per route and keeps the original call; actual adapter failures propagate directly and are never dispatched twice.
+
+**Refresh.** Both sources run in parallel; manual and scheduled refreshes share an in-flight request. Each HTTP request has a 30-second timeout. A failed request or a parse producing no qualifying models keeps that source’s last good data; consecutive failures warn only once. Unload stops timers and cancels requests. The host retains only the most recent pair of source catalogs in memory, keyed by the Cordis root. Reloading the same URLs reuses those results under the new overrides without requiring another manual fetch. A changed URL or a host restart starts empty. Keeping one pair avoids losing manual results at unload, when it would already be too late to reconstruct them without network access. Restoring, refreshing and unloading signal `llm/models-updated` for affected enumerable routes.
+
+## Web entries
+
+DSH 0.3.0-rc.3 displays the module names declared in the bundle patch but skips package subpaths during Web discovery. `dsh-issue-fixes/settings` and `dsh-issue-fixes/recent-view-cache` each mount `ui/<component>/index.js` in the Loader’s in-memory root. The nearest `package.json` declares `dsh.client` and `./client`. File URLs may appear in runtime diagnostics, not in **Components** or the profile patch. The package root has no browser declaration.
+
+Each enabled Web component costs one additional in-memory entry. It must exist at discovery time or the switch can show a running plugin without its browser module. Startup failure or unload removes that entry. The host supplies the current set on reconnect without a plugin-list query. Recheck discovery and teardown on DSH upgrades.
+
+`ui/settings/client.js` registers the bundle’s `plugins.bundle.config` slot. Its owner-only remote namespace `issueFixesReasoningLevels` uses `ctx.remote.$mount`, `typertRemote` and the `remote-methods` descriptor. `readConfig` returns `reasoning`, `glob` and `defaults`; `updateConfig(section, patch)` validates the selected section and delegates to the [configuration editor](project.md#configuration). A missing editor or rejected write returns an error. The page locks editing and tab changes during the write, and never replaces a draft modified after submission.
+
+`refresh` and `listModels` delegate to `issueFixesReasoningCatalog` and report unavailability when the reasoning row is off. `listModels` hides successful empty lists, reports a sanitized error for each failed provider, and retains healthy results. Any successful source in a manual refresh triggers a new model list without reloading the drafts. The badges show catalog contents, not a guarantee that a route supports every level.

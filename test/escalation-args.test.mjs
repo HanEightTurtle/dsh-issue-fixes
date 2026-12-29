@@ -61,7 +61,15 @@ function installListener(ctx) {
   return event
 }
 
-async function runChunks(ctx, chunks, options = {}) {
+const sandboxFields = {
+  sandbox_permissions: { type: 'string', enum: ['workspace-write', 'danger-full-access'] },
+  justification: { type: 'string' },
+}
+const sandboxOptions = deepFreeze({ tools: ['bash', 'pwsh', 'run_code', 'edit', 'write', 'apply_patch'].map(name => ({
+  name, parameters: { type: 'object', properties: sandboxFields },
+})) })
+
+async function runChunks(ctx, chunks, options = sandboxOptions) {
   const event = installListener(ctx)
   const output = await collect(event.handler(options, () => chunks))
   return { output, event }
@@ -103,21 +111,31 @@ test('passes through non-target chunks and tool calls without escalation fields 
   }
 })
 
-test('preserves independent justification parameters declared by the selected tool schema', async () => {
-  const justification = { type: 'string' }
-  const tools = [
-    { name: 'decision', parameters: { properties: { justification }, required: ['justification'] } },
-    { name: 'custom', parameters: { properties: { justification, sandbox_permissions: {} } } },
-  ]
-  const own = blockChunk('decision', { justification: 'required by this tool' })
-  const orphan = blockChunk('custom', { justification: 'orphan' })
-  const { output } = await runChunks(makeCtx(), [own, orphan], deepFreeze({ tools }))
-  assert.equal(output[0], own)
-  assert.deepEqual(parseOutputArgs(output[1]), {})
+test('unknown tools, shadowed names and unadvertised sandbox modes pass through unchanged', async () => {
+  const justification = { justification: 'business reason' }
+  for (const [name, properties, required, args] of [
+    ['set_policy', { sandbox_permissions: { type: 'string', enum: ['read-only'] } }, ['sandbox_permissions'], { sandbox_permissions: 'read-only' }],
+    ['record_decision', { justification: { type: 'string' }, sandbox_permissions: { type: 'boolean' } }, ['justification'], justification],
+    ['custom_tool', sandboxFields, [], justification],
+    ['bash', { justification: { type: 'string' } }, [], justification],
+    ['edit', sandboxFields, ['justification'], justification],
+    ['write', { ...sandboxFields, sandbox_permissions: { type: 'string', enum: ['custom'] } }, [], justification],
+    ['bash', sandboxFields, [], { sandbox_permissions: null, justification: null }],
+    ['bash', sandboxFields, [], { sandbox_permissions: 'read-only' }],
+  ]) {
+    const chunk = deepFreeze(blockChunk(name, args))
+    const tools = [{ name, parameters: { type: 'object', properties, required, additionalProperties: false } }]
+    const { output } = await runChunks(makeCtx(), [chunk], deepFreeze({ tools }))
+    assert.equal(output[0], chunk, name)
+  }
+  const orphan = blockChunk('bash', justification)
+  for (const options of [{}, { tools: [] }, { tools: [{ name: 'bash' }] }]) {
+    assert.equal((await runChunks(makeCtx(), [orphan], options)).output[0], orphan)
+  }
 })
 
-test('removes orphan justification without sandbox_permissions for unknown tools', async () => {
-  for (const tool of ['bash', 'edit', 'custom_tool']) {
+test('removes orphan justification only for confirmed sandbox tools', async () => {
+  for (const tool of ['bash', 'edit', 'run_code']) {
     for (const justification of ['because', '', null, 42]) {
       const args = { command: 'ls', description: 'List files', justification }
       const chunk = deepFreeze(blockChunk(tool, args))
@@ -145,7 +163,6 @@ test('fills missing, blank, or non-string justification when sandbox_permissions
       fragment: 'src/new.js',
     },
     { tool: 'apply_patch', args: { input: '+++ b/lib/x.js\n--- a/lib/x.js\n' }, fragment: 'lib/x.js' },
-    { tool: 'custom_tool', args: {}, fragment: 'custom_tool' },
   ]
   for (const item of cases) {
     for (const justification of [undefined, '', '   ', null, 42]) {
@@ -295,7 +312,7 @@ test('stream preserves chunk order, propagates downstream errors, calls next laz
     justification: '',
   }, { index: 2, id: 'call-2' })
   let nextCalls = 0
-  const stream = listener.handler({}, () => {
+  const stream = listener.handler(sandboxOptions, () => {
     nextCalls += 1
     return (async function* () {
       yield firstTarget
@@ -317,7 +334,7 @@ test('stream preserves chunk order, propagates downstream errors, calls next laz
   assert.equal(secondArgs.sandbox_permissions, 'workspace-write')
   assert.ok(secondArgs.justification.includes('a.js'))
 
-  const errorStream = listener.handler({}, () => (async function* () {
+  const errorStream = listener.handler(sandboxOptions, () => (async function* () {
     yield firstTarget
     throw new Error('stream boom')
   })())

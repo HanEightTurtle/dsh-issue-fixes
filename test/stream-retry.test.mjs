@@ -110,6 +110,27 @@ test('matches server overload wording and skips ABORTED', () => {
   assert.equal(SERVER_OVERLOAD_PATTERN.test('Our servers are currently overloaded. Please try again later.'), true)
 })
 
+test('client errors cannot become transport or server retries through quoted error text', () => {
+  const policy = { mode: 'normal', retryableCodes: ['TRANSPORT', 'SERVER'], maxDelayMs: 10000 }
+  for (const [status, message] of [
+    [400, 'overloaded_error'], [404, 'model overloaded not found'], [422, 'invalid value "overloaded"'],
+    [499, 'stream closed before response.completed'], [404, 'unexpected EOF'],
+    [undefined, '404 model overloaded not found'], [undefined, 'HTTP/1.1 422 invalid value "overloaded"'],
+    [undefined, 'gateway API error (404): stream disconnected before completion'],
+  ]) {
+    const chunk = finishChunk(failure({ status, message, providerRetryAfterMs: 60000 }))
+    assert.equal(rewriteChunk(chunk, policy), chunk, message)
+  }
+  for (const status of [undefined, 399, 500]) {
+    const chunk = finishChunk(failure({ status, message: 'overloaded_error' }))
+    assert.equal(rewriteChunk(chunk).reason.failure.code, 'SERVER')
+  }
+  const rateLimit = finishChunk(failure({ code: 'RATE_LIMIT', status: 429, message: 'overloaded', providerRetryAfterMs: 60000 }))
+  const adjusted = rewriteChunk(rateLimit, { ...policy, retryableCodes: ['RATE_LIMIT'] }).reason.failure
+  assert.equal(adjusted.code, 'RATE_LIMIT')
+  assert.equal(adjusted.providerRetryAfterMs, undefined)
+})
+
 test('rewrites matching PI_AI_ERROR finish failures to TRANSPORT without mutating input', () => {
   const messages = [
     'stream error: stream disconnected before completion: stream closed before response.completed',

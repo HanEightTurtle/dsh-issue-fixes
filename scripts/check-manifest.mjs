@@ -36,18 +36,21 @@ const dsh = pkg.dsh || {}
 if (!dsh.bundle || typeof dsh.bundle.patch !== 'string') fail('dsh.bundle.patch is missing')
 if (!insidePackage(dsh.bundle.patch)) fail('dsh.bundle.patch must stay inside the package')
 mustExist(dsh.bundle.patch, 'dsh.bundle.patch')
-if (dsh.client !== undefined && !Object.prototype.hasOwnProperty.call(exportsMap, './client')) {
-  fail('package.json declares dsh.client but exports has no ./client')
+if (dsh.client !== undefined) fail('the reasoning root must not activate a Web component')
+
+if (!exportsMap['.'] || exportsMap['.'] !== exportsMap['./reasoning-levels']) {
+  fail('the legacy root and reasoning-levels must export the same plugin')
 }
 
-// Every plugin subpath export must be mounted by a bundle-patch row and every
-// row must resolve to an exported subpath, so the manifest cannot silently
-// drop or mismatch a plugin.
+// The Components list uses insertions, not group containers or later overrides.
 const patchText = readFileSync(at(dsh.bundle.patch), 'utf8')
 const rows = []
 let current = null
+let inserting = false
 for (const rawLine of patchText.split(/\r?\n/)) {
   const line = rawLine.replace(/\s+#.*$/, '')
+  if (line.startsWith('- ')) inserting = line.startsWith('- insert:')
+  if (!inserting) continue
   const idMatch = /^\s*-\s+id:\s*(.+?)\s*$/.exec(line)
   if (idMatch) {
     current = { id: idMatch[1].replace(/^['"]|['"]$/g, ''), name: null }
@@ -61,39 +64,49 @@ for (const rawLine of patchText.split(/\r?\n/)) {
 }
 if (rows.length === 0) fail(dsh.bundle.patch + ' inserts no plugin rows')
 const seenIds = new Set()
+const mounted = new Set()
 for (const row of rows) {
   if (!row.id) fail(dsh.bundle.patch + ' has a row without id')
   if (seenIds.has(row.id)) fail(dsh.bundle.patch + ' has duplicate row id ' + row.id)
   seenIds.add(row.id)
   if (typeof row.name !== 'string' || row.name.length === 0) fail('row ' + row.id + ' has no name')
-  if (row.name !== pkg.name && !row.name.startsWith(pkg.name + '/')) {
-    fail('row ' + row.id + ' name ' + row.name + ' does not belong to ' + pkg.name)
-  }
-  const subpath = row.name === pkg.name ? '.' : './' + row.name.slice(pkg.name.length + 1)
+  if (row.name === 'cordis:group') continue
+  if (!row.name.startsWith(pkg.name + '/')) fail('expected a component subpath for ' + row.id)
+  const subpath = './' + row.name.slice(pkg.name.length + 1)
   if (!Object.prototype.hasOwnProperty.call(exportsMap, subpath)) {
     fail('row ' + row.id + ' references ' + row.name + ' but exports has no ' + subpath)
   }
+  mounted.add(subpath)
 }
 for (const key of Object.keys(exportsMap)) {
-  if (key === '.') {
-    if (!rows.some((row) => row.name === pkg.name)) fail('exports["."] is not mounted by any row in ' + dsh.bundle.patch)
-    continue
-  }
   if (!key.startsWith('./') || key === './package.json' || key === './client'
-    || key.startsWith('./locale/') || key === './icon') continue
-  const expectedName = pkg.name + '/' + key.slice(2)
-  if (!rows.some((row) => row.name === expectedName)) {
+    || key.endsWith('/locale/*.json') || key === './icon') continue
+  if (!mounted.has(key)) {
     fail('exports[' + key + '] is not mounted by any row in ' + dsh.bundle.patch)
   }
 }
 
+const uiFiles = []
+for (const part of ['recent-view-cache', 'settings']) {
+  const dir = 'ui/' + part
+  const component = JSON.parse(readFileSync(at(dir + '/package.json'), 'utf8'))
+  if (!rows.some(row => row.id === 'issue-fixes-' + part && row.name === pkg.name + '/' + part)) {
+    fail('missing Web component subpath: ' + part)
+  }
+  if (component.name !== pkg.name + '-' + part || component.version !== pkg.version || component.engines?.dsh !== pkg.engines.dsh
+    || component.dsh?.client?.platform !== 'web' || component.exports?.['.'] !== './index.js'
+    || component.exports?.['./client'] !== './client.js') fail('invalid client component: ' + dir)
+  uiFiles.push(dir + '/index.js', dir + '/client.js')
+}
+
 for (const locale of ['en', 'zh']) {
-  const file = 'locale/' + locale + '.json'
-  mustExist(file, 'manifest locale')
-  const document = JSON.parse(readFileSync(at(file), 'utf8'))
-  if (typeof document.meta?.title !== 'string' || document.meta.title.length === 0) fail(file + ' has no meta.title')
-  if (typeof document.meta?.description !== 'string' || document.meta.description.length === 0) {
-    fail(file + ' has no meta.description')
+  for (const prefix of ['', '/reasoning-levels']) {
+    const file = new URL(import.meta.resolve(pkg.name + prefix + '/locale/' + locale + '.json'))
+    const document = JSON.parse(readFileSync(file, 'utf8'))
+    for (const field of ['title', 'description']) {
+      const text = document.meta?.[field]
+      if (typeof text !== 'string' || !text.trim()) fail(file + ' has no meta.' + field)
+    }
   }
 }
 
@@ -109,7 +122,7 @@ if (statSync(at(icon)).size > 256 * 1024) fail(icon + ' exceeds 256 KiB')
 const runtimeFiles = [
   ...readdirSync(root).filter((name) => name.endsWith('.js') && !name.startsWith('.')),
   ...expand('lib/*.js'),
-  ...expand('ui/*.js'),
+  ...uiFiles,
 ]
 for (const file of [...runtimeFiles, ...expand('scripts/*.mjs'), ...expand('test/*.mjs')]) {
   execFileSync(process.execPath, ['--check', at(file)], { stdio: 'pipe' })
